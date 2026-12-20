@@ -50,3 +50,7 @@
 - [Поддерживаемые Vite-ветки](https://vite.dev/releases), [Vite и публичные env-переменные](https://vite.dev/guide/env-and-mode.html), [миграция Vitest 4](https://v4.vitest.dev/guide/migration.html), [метаданные Vitest 4.1.12](https://registry.npmjs.org/vitest/4.1.12).
 - [SheetJS CE, установка из tarball](https://docs.sheetjs.com/docs/getting-started/installation/nodejs/), [GHSA-4r6h-8v6p-xvw6](https://github.com/advisories/GHSA-4r6h-8v6p-xvw6), [GHSA-5pgg-2g8v-p4x9](https://github.com/advisories/GHSA-5pgg-2g8v-p4x9).
 - [Журнал Firebase JS SDK](https://firebase.google.com/support/release-notes/js), [релиз 13.5.1](https://github.com/firebase/firebase-js-sdk/releases/tag/firebase%4013.5.1), [справочник Firestore Lite](https://firebase.google.com/docs/reference/js/firestore_lite), [метаданные Firestore 4.21.0](https://registry.npmjs.org/@firebase%2ffirestore/4.21.0), [gRPC advisory 1](https://github.com/advisories/GHSA-m9gg-hp2v-232j), [gRPC advisory 2](https://github.com/advisories/GHSA-f596-whhp-79r4).
+
+## Повторный локальный прогон координатора
+
+На итоговом коде повторно прошли 64 Python-теста, 62 frontend-теста, TypeScript, Vite build, полный и production npm audit (0). Независимое ревью ограничено критичными изменёнными границами; не весь репозиторий проверяется сторонними рецензентами. Реальные интеграционные ограничения перечислены выше.
