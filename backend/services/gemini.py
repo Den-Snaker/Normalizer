@@ -6,11 +6,8 @@ import asyncio
 from typing import List, Dict, Any, Optional
 from google import genai
 from google.genai import types
-from dotenv import load_dotenv
-
-load_dotenv()
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+import httpx
+from settings import DEFAULT_GEMINI_MODEL
 
 CATEGORIES_CONFIG = {
     "Сервер": [],
@@ -47,11 +44,52 @@ CATEGORY_KTRU_INDICES = {
 }
 
 
-def get_client():
-    return genai.Client(api_key=GEMINI_API_KEY)
+class GeminiError(Exception):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
 
 
-async def extract_data_with_schema(content: str, dictionary: List[Dict], model: str = "gemini-2.0-flash") -> Dict[str, Any]:
+async def generate(model: str, prompt: str, config: types.GenerateContentConfig):
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise GeminiError(503, "Серверный GEMINI_API_KEY не задан")
+    try:
+        # Explicitly close both of the SDK's HTTP clients.
+        with genai.Client(api_key=key) as client:
+            async with client.aio as async_client:
+                async with asyncio.timeout(90):
+                    return await async_client.models.generate_content(
+                        model=model, contents=prompt, config=config,
+                    )
+    except (TimeoutError, httpx.TimeoutException):
+        raise GeminiError(504, "Истекло время ожидания Gemini") from None
+    except genai.errors.APIError as exc:
+        status = 429 if exc.code == 429 else 502
+        raise GeminiError(status, f"Ошибка ответа Gemini (HTTP {exc.code})") from None
+    except (httpx.RequestError, ValueError):
+        raise GeminiError(502, "Не удалось получить ответ Gemini") from None
+
+
+def format_usage(response) -> str:
+    usage = response.usage_metadata
+    prompt = (usage.prompt_token_count or 0) if usage else 0
+    completion = (usage.candidates_token_count or 0) if usage else 0
+    total = (usage.total_token_count or prompt + completion) if usage else 0
+    return f"K_{prompt}+P_{completion}=T_{total}"
+
+
+def response_object(response) -> dict:
+    try:
+        result = json.loads(response.text or "")
+        if not isinstance(result, dict):
+            raise ValueError("Expected object")
+        return result
+    except (TypeError, ValueError):
+        raise GeminiError(502, "Gemini не вернул ожидаемый JSON") from None
+
+
+async def extract_data_with_schema(content: str, dictionary: List[Dict], model: str = DEFAULT_GEMINI_MODEL) -> Dict[str, Any]:
     categories_list = list(CATEGORIES_CONFIG.keys())
     dict_by_category = {}
     for d in dictionary:
@@ -107,18 +145,14 @@ async def extract_data_with_schema(content: str, dictionary: List[Dict], model: 
 {content}
 """
 
-    client = get_client()
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    response = await generate(
+        model, prompt, types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.1
         )
     )
     
-    token_usage = f"K_{response.usage_metadata.prompt_token_count or 0}+P_{response.usage_metadata.candidates_token_count or 0}=T_{response.usage_metadata.total_token_count or 0}"
+    token_usage = format_usage(response)
     
     def normalize_value(value: Optional[str], field_name: str = "") -> Optional[str]:
         if not value:
@@ -182,22 +216,23 @@ async def extract_data_with_schema(content: str, dictionary: List[Dict], model: 
                     mapped[match_name]["value"] = value
         item["characteristics"] = list(mapped.values())
 
-    try:
-        result = json.loads(response.text)
-        items = result.get("items", []) or []
-        for item in items:
-            chars = item.get("characteristics") or []
-            if isinstance(chars, list):
-                for char in chars:
-                    if isinstance(char, dict):
-                        char["value"] = normalize_value(char.get("value"), char.get("name", ""))
-        return {"items": items, "metadata": result.get("metadata", {}), "token_usage": token_usage}
+    result = response_object(response)
+    items = result.get("items")
+    metadata = result.get("metadata") or {}
+    if not isinstance(items, list) or not isinstance(metadata, dict):
+        raise GeminiError(502, "Gemini вернул некорректные поля заказа")
+    for item in items:
+        if not isinstance(item, dict):
+            raise GeminiError(502, "Gemini вернул некорректную позицию заказа")
+        chars = item.get("characteristics") or []
+        if not isinstance(chars, list) or any(not isinstance(char, dict) for char in chars):
+            raise GeminiError(502, "Gemini вернул некорректные характеристики")
+        for char in chars:
+            char["value"] = normalize_value(char.get("value"), char.get("name", "")) or ""
+    return {"items": items, "metadata": metadata, "token_usage": token_usage}
 
-    except Exception:
-        return {"items": [], "metadata": {}, "token_usage": token_usage}
 
-
-async def enrich_item_with_ktru(item: Dict, model: str = "gemini-2.0-flash") -> Dict[str, str]:
+async def enrich_item_with_ktru(item: Dict, model: str = DEFAULT_GEMINI_MODEL) -> Dict[str, str]:
     prompt = f"""Определи код КТРУ (Каталог товаров, работ, услуг) для товара.
 
 Товар: {item.get('name', '')}
@@ -210,27 +245,22 @@ async def enrich_item_with_ktru(item: Dict, model: str = "gemini-2.0-flash") -> 
 Код должен быть в формате XX.XX.XX.XXX-XXXXXXXXX или XX.XX.XX.XXX
 """
 
-    client = get_client()
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    response = await generate(
+        model, prompt, types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.1
         )
     )
     
-    token_usage = f"K_{response.usage_metadata.prompt_token_count or 0}+P_{response.usage_metadata.candidates_token_count or 0}=T_{response.usage_metadata.total_token_count or 0}"
+    token_usage = format_usage(response)
     
-    try:
-        result = json.loads(response.text)
-        return {"ktru_code": result.get("ktru_code", ""), "token_usage": token_usage}
-    except:
-        return {"ktru_code": "", "token_usage": token_usage}
+    code = response_object(response).get("ktru_code")
+    if code is not None and not isinstance(code, str):
+        raise GeminiError(502, "Gemini вернул некорректный код КТРУ")
+    return {"ktru_code": code or "", "token_usage": token_usage}
 
 
-async def suggest_dictionary_fields(category: str, model: str = "gemini-2.0-flash") -> Dict[str, Any]:
+async def suggest_dictionary_fields(category: str, model: str = DEFAULT_GEMINI_MODEL) -> Dict[str, Any]:
     ktru_index = CATEGORY_KTRU_INDICES.get(category, "")
     
     prompt = f"""Предложи характеристики для категории оборудования.
@@ -244,18 +274,14 @@ async def suggest_dictionary_fields(category: str, model: str = "gemini-2.0-flas
 Верни только существенные технические характеристики (не более 15).
 """
 
-    client = get_client()
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    response = await generate(
+        model, prompt, types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.2
         )
     )
     
-    token_usage = f"K_{response.usage_metadata.prompt_token_count or 0}+P_{response.usage_metadata.candidates_token_count or 0}=T_{response.usage_metadata.total_token_count or 0}"
+    token_usage = format_usage(response)
     
     try:
         result = json.loads(response.text)
@@ -264,7 +290,7 @@ async def suggest_dictionary_fields(category: str, model: str = "gemini-2.0-flas
         return {"fields": [], "token_usage": token_usage}
 
 
-async def find_duplicate_fields(category: str, fields: List[str], model: str = "gemini-2.0-flash") -> Dict[str, Any]:
+async def find_duplicate_fields(category: str, fields: List[str], model: str = DEFAULT_GEMINI_MODEL) -> Dict[str, Any]:
     prompt = f"""Найди дублирующиеся характеристики в списке.
 
 Категория: {category}
@@ -283,18 +309,14 @@ async def find_duplicate_fields(category: str, fields: List[str], model: str = "
 Группируй только очевидные дубликаты (синонимы, разные написания одного понятия).
 """
 
-    client = get_client()
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    response = await generate(
+        model, prompt, types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.1
         )
     )
     
-    token_usage = f"K_{response.usage_metadata.prompt_token_count or 0}+P_{response.usage_metadata.candidates_token_count or 0}=T_{response.usage_metadata.total_token_count or 0}"
+    token_usage = format_usage(response)
     
     try:
         result = json.loads(response.text)
@@ -303,7 +325,7 @@ async def find_duplicate_fields(category: str, fields: List[str], model: str = "
         return {"groups": [], "token_usage": token_usage}
 
 
-async def fetch_raw_ktru_fields(ktru_code: str, model: str = "gemini-2.0-flash") -> Dict[str, Any]:
+async def fetch_raw_ktru_fields(ktru_code: str, model: str = DEFAULT_GEMINI_MODEL) -> Dict[str, Any]:
     prompt = f"""Найди информацию о коде КТРУ: {ktru_code}
 
 Верни JSON:
@@ -317,17 +339,13 @@ async def fetch_raw_ktru_fields(ktru_code: str, model: str = "gemini-2.0-flash")
 Используй актуальные данные из открытых источников.
 """
 
-    client = get_client()
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    response = await generate(
+        model, prompt, types.GenerateContentConfig(
             temperature=0.2
         )
     )
     
-    token_usage = f"K_{response.usage_metadata.prompt_token_count or 0}+P_{response.usage_metadata.candidates_token_count or 0}=T_{response.usage_metadata.total_token_count or 0}"
+    token_usage = format_usage(response)
     
     text = response.text or ""
     sources = []
@@ -347,7 +365,7 @@ async def fetch_raw_ktru_fields(ktru_code: str, model: str = "gemini-2.0-flash")
     return {"text": text, "token_usage": token_usage, "sources": sources}
 
 
-async def verify_category_ktru_index(category: str, model: str = "gemini-2.0-flash") -> Dict[str, Any]:
+async def verify_category_ktru_index(category: str, model: str = DEFAULT_GEMINI_MODEL) -> Dict[str, Any]:
     prompt = f"""Определи актуальный код КТРУ для категории: {category}
 
 Верни JSON:
@@ -356,18 +374,14 @@ async def verify_category_ktru_index(category: str, model: str = "gemini-2.0-fla
 Код должен быть в формате XX.XX.XX.XXX
 """
 
-    client = get_client()
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    response = await generate(
+        model, prompt, types.GenerateContentConfig(
             response_mime_type="application/json",
             temperature=0.1
         )
     )
     
-    token_usage = f"K_{response.usage_metadata.prompt_token_count or 0}+P_{response.usage_metadata.candidates_token_count or 0}=T_{response.usage_metadata.total_token_count or 0}"
+    token_usage = format_usage(response)
     
     try:
         result = json.loads(response.text)

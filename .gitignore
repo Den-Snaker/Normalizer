@@ -16,6 +16,8 @@ build/
 
 # Environment & secrets
 .env
+.env.*
+!.env.example
 .deploy/
 *.pem
 *.key
@@ -56,3 +58,5 @@ OpenCode_context_*.html
 coverage/
 .coverage
 htmlcov/
+# Local agent state
+/.openclaw/

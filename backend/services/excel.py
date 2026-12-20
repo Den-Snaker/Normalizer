@@ -21,6 +21,17 @@ CATEGORIES_CONFIG = {
 }
 
 
+def save_text_workbook(workbook: Workbook, output: io.BytesIO) -> None:
+    # Generated reports do not contain intended formulas. Excel should display
+    # input strings (document names, values, supplier details) as literal text.
+    for sheet in workbook.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+    workbook.save(output)
+
+
 def generate_template(dictionary: List[Dict], unitsByCategory: Dict = None, ktruValues: Dict = None) -> bytes:
     wb = Workbook()
     ws = wb.active
@@ -74,7 +85,7 @@ def generate_template(dictionary: List[Dict], unitsByCategory: Dict = None, ktru
         ws.column_dimensions[get_column_letter(col)].width = 18
     
     output = io.BytesIO()
-    wb.save(output)
+    save_text_workbook(wb, output)
     return output.getvalue()
 
 
@@ -160,7 +171,7 @@ def fill_excel(items: List[Dict], metadata: Dict, dictionary: List[Dict]) -> byt
         ws.column_dimensions[get_column_letter(col)].width = 16
     
     output = io.BytesIO()
-    wb.save(output)
+    save_text_workbook(wb, output)
     return output.getvalue()
 
 
@@ -207,27 +218,24 @@ def generate_consolidated_report(orders: List[Dict], dictionary: List[Dict]) -> 
         ws.column_dimensions[get_column_letter(col)].width = 20
     
     output = io.BytesIO()
-    wb.save(output)
+    save_text_workbook(wb, output)
     return output.getvalue()
 
 
 def parse_dictionary_from_excel(file_content: bytes) -> Dict[str, List[str]]:
-    wb = load_workbook(io.BytesIO(file_content))
-    ws = wb.active
-    
-    result = {}
-    
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        if row[0]:
-            category = str(row[0]).strip()
-            if category not in result:
-                result[category] = []
-            
-            for cell in row[1:]:
-                if cell and str(cell).strip():
-                    result[category].append(str(cell).strip())
-    
-    return result
+    wb = load_workbook(io.BytesIO(file_content), read_only=True, data_only=True, keep_links=False)
+    try:
+        # The format is a header followed by category and characteristic columns.
+        result: Dict[str, List[str]] = {}
+        for row in wb.active.iter_rows(min_row=2, values_only=True):
+            if not row or row[0] is None or not (category := str(row[0]).strip()):
+                continue
+            fields = [str(cell).strip() for cell in row[1:] if cell is not None and str(cell).strip()]
+            if fields:
+                result.setdefault(category, []).extend(fields)
+        return result
+    finally:
+        wb.close()
 
 
 def export_ktru_lookup_to_excel(ktru_code: str, data: str) -> bytes:
@@ -253,7 +261,7 @@ def export_ktru_lookup_to_excel(ktru_code: str, data: str) -> bytes:
     ws['A4'].alignment = Alignment(wrap_text=True, vertical='top')
     
     output = io.BytesIO()
-    wb.save(output)
+    save_text_workbook(wb, output)
     return output.getvalue()
 
 
@@ -302,7 +310,7 @@ def generate_ktru_template_with_values(ktru_code: str, characteristics: List[Dic
     ws.column_dimensions['C'].width = 100
     
     output = io.BytesIO()
-    wb.save(output)
+    save_text_workbook(wb, output)
     return output.getvalue()
 
 
@@ -371,5 +379,5 @@ def export_scanned_codes_xlsx(codes: List[Dict]) -> bytes:
     ws.auto_filter.ref = f"A1:E{row_idx-1}"
     
     output = io.BytesIO()
-    wb.save(output)
+    save_text_workbook(wb, output)
     return output.getvalue()

@@ -9,27 +9,37 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@google/genai": "1.34.0",
     "dexie": "4.0.1",
-    "firebase": "^12.8.0",
-    "mammoth": "1.8.0",
+    "firebase": "13.5.1",
+    "mammoth": "^1.13.1",
     "msgreader": "1.0.1",
-    "pdfjs-dist": "^4.4.168",
+    "pdfjs-dist": "^4.10.38",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
-    "xlsx": "0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^22.14.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "@vitest/coverage-v8": "4.1.12",
+    "autoprefixer": "^10.4.0",
     "jsdom": "^24.1.3",
+    "postcss": "^8.5.0",
+    "tailwindcss": "^3.4.19",
     "typescript": "~5.8.2",
-    "vite": "^6.2.0",
-    "vitest": "^3.2.4"
+    "vite": "^6.4.6",
+    "vitest": "~4.1.12"
+  },
+  "engines": {
+    "node": "^24.12.0"
   }
 }

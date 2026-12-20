@@ -1,6 +1,5 @@
 import { getApiUrl } from './db';
 import { addLog } from './logger';
-import { getApiUrl } from './db';
 
 export const fetchKtruFieldsFromBackend = async (
   itemId: string,

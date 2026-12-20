@@ -1,15 +1,14 @@
-FROM node:20-alpine AS build
+FROM node:24-alpine AS build
 
 WORKDIR /app
-
-COPY package.json package-lock.json* ./
-RUN npm install
-RUN chmod +x node_modules/.bin/vite
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 COPY . .
-RUN node node_modules/vite/bin/vite.js build
+ENV VITE_API_URL=/api
+RUN npm run build
 
-FROM nginx:1.27-alpine
+FROM nginx:stable-alpine
 
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf

@@ -49,7 +49,7 @@ export interface DictionaryField {
   fieldName: string;
   isActive: boolean;
   unit?: string;
-  values?: string[];
+  values?: string;
 }
 
 export interface FieldChange {
@@ -84,6 +84,7 @@ export interface Task {
   status: 'queued' | 'processing' | 'enriching' | 'completed' | 'error';
   progress: number;
   error?: string;
+  warning?: string;
   xlsxUrl?: string;
   xlsxFileName?: string;
 }

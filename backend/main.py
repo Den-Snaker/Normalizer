@@ -1,15 +1,18 @@
 import os
 import uuid
-import json
 import asyncio
 import httpx
-from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from urllib.parse import quote
 from typing import List, Optional
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Query, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from sqlalchemy import select, delete, func, and_
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
+from sqlalchemy import select, delete, and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 import io
@@ -17,39 +20,55 @@ import io
 from models import Base, DictionaryField, Order, EquipmentItem, CategoryMetadata, EquipmentCategory, KtruCharacteristicValue, KtruScannedCode
 from schemas import (
     OrderCreate, OrderResponse, DictionaryFieldCreate, DictionaryFieldResponse,
-    CategoryMetadataCreate, CategoryMetadataResponse, EquipmentItemResponse,
+    CategoryMetadataResponse,
     ConnectionStatus, ExtractRequest, ExtractResponse, EnrichRequest, EnrichResponse,
     DuplicateCheckRequest, DuplicateCheckResponse, KtruLookupResponse, ScannedCodeCreate,
-    OllamaRequest, OllamaResponse
+    OllamaRequest, OllamaResponse, EquipmentItemCreate
 )
-from database import engine, get_session, init_db, check_connection
+from database import get_engine, get_session, init_db, check_connection
+from settings import DEFAULT_GEMINI_MODEL
 from services.parsers import parse_file, get_allowed_extensions
 from services.ktru_parser import fetch_ktru_fields, fetch_ktru_fields_with_units, fetch_ktru_characteristic_values
 from services.gemini import (
     extract_data_with_schema, enrich_item_with_ktru, suggest_dictionary_fields,
     find_duplicate_fields, fetch_raw_ktru_fields, verify_category_ktru_index,
-    CATEGORIES_CONFIG, CATEGORY_KTRU_INDICES
+    CATEGORIES_CONFIG, CATEGORY_KTRU_INDICES, GeminiError
 )
 from services.excel import (
     generate_template, fill_excel, generate_consolidated_report,
     parse_dictionary_from_excel, export_ktru_lookup_to_excel, generate_ktru_template_with_values
 )
 
-app = FastAPI(title="Нормализатор заказов по КТРУ API", version="2.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        await init_db()
+        await seed_initial_data()
+        yield
+    finally:
+        if get_engine.cache_info().currsize:
+            await get_engine().dispose()
+            get_engine.cache_clear()
 
+
+app = FastAPI(
+    title="Нормализатор заказов по КТРУ API",
+    version="2.0.0",
+    lifespan=lifespan,
+)
+
+DEFAULT_CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:4173,http://127.0.0.1:4173"
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", DEFAULT_CORS_ORIGINS).split(",") if origin.strip()],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-Short-Auth-Token"],
 )
 
 
-@app.on_event("startup")
-async def startup():
-    await init_db()
-    await seed_initial_data()
+@app.exception_handler(GeminiError)
+async def handle_gemini_error(request, exc: GeminiError):
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
 
 async def seed_initial_data():
@@ -80,125 +99,46 @@ async def seed_initial_data():
         await session.commit()
 
 
-# OLLAMA_CLOUD_API_KEY is intentionally NOT loaded from env for security reasons
-# Users must provide their API key through the UI settings
-
-
-CLOUD_MODELS = {
-    "glm-5", "glm-5.1", "glm-4.7", "glm-4.7-flash", "glm-4.6",
-    "kimi-k2.6", "kimi-k2.5",
-    "minimax-m2.7", "minimax-m2.5",
-    "nemotron-3-super", "deepseek-v3.2", "deepseek-v4-pro", "deepseek-v4-flash",
-    "gemma4", "devstral-2:123b", "devstral-small-2:24b",
-    "nemotron-cascade-2:30b", "lfm2:24b",
-    "qwen3.5:cloud", "qwen3.5:397b-cloud",
-    "qwen3-coder-next", "qwen3-next:80b",
-    "qwen3-vl:235b-cloud", "qwen3-vl:235b-instruct-cloud",
-    "glm-ocr", "gemini-3-flash-preview",
-    "nemotron3",
-}
-
-
-def _is_cloud_model(model_name: str) -> bool:
-    base = model_name.split(":")[0]
-    return base in CLOUD_MODELS or model_name in CLOUD_MODELS
+OLLAMA_GENERATE_URL = "https://ollama.com/api/generate"
 
 
 @app.post("/ollama/generate", response_model=OllamaResponse)
 async def ollama_generate(request: OllamaRequest):
-    """
-    Прокси для запросов к облачному Ollama API.
-    API ключ должен быть передан в запросе (api_key) - это обязательно для безопасности.
-    """
-    api_key = request.api_key
+    api_key = request.api_key.strip() if request.api_key else ""
     if not api_key:
-        raise HTTPException(status_code=400, detail="API ключ Ollama Cloud не указан. Введите ключ в настройках приложения.")
-    
-    endpoint = "https://ollama.com/api"
-    
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}"
-    }
-    
-    is_cloud = _is_cloud_model(request.model)
-    
-    if is_cloud:
-        body = {
-            "model": request.model,
-            "prompt": request.prompt,
-            "stream": False,
-        }
-        if request.images:
-            body["images"] = request.images
-        if request.options:
-            body["options"] = request.options
-        
+        raise HTTPException(status_code=400, detail="API ключ Ollama Cloud не указан.")
+
+    body = request.model_dump(exclude={"api_key", "stream"}, exclude_none=True)
+    body["stream"] = False
+    try:
         async with httpx.AsyncClient(timeout=600.0) as client:
             response = await client.post(
-                f"{endpoint}/generate",
-                headers=headers,
-                json=body
+                OLLAMA_GENERATE_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=body,
             )
-            
-            if response.status_code != 200:
-                raise HTTPException(
-                    status_code=response.status_code,
-                    detail=f"Ошибка Ollama: {response.text}"
-                )
-            
-            data = response.json()
-            
-            content = data.get("response", "")
-            
-            token_usage = None
-            if "prompt_eval_count" in data or "eval_count" in data:
-                prompt_tokens = data.get("prompt_eval_count", 0) or 0
-                completion_tokens = data.get("eval_count", 0) or 0
-                total = prompt_tokens + completion_tokens
-                token_usage = f"K_{prompt_tokens}+P_{completion_tokens}=T_{total}"
-            
-            return OllamaResponse(
-                response=content,
-                token_usage=token_usage
-            )
-    else:
-        body = {
-            "model": request.model,
-            "prompt": request.prompt,
-            "stream": False,
-        }
-        if request.options:
-            body["options"] = request.options
-        if request.images:
-            body["images"] = request.images
-        
-        async with httpx.AsyncClient(timeout=600.0) as client:
-            response = await client.post(
-                f"{endpoint}/generate",
-                headers=headers,
-                json=body
-            )
-            
-            if response.status_code != 200:
-                raise HTTPException(
-                    status_code=response.status_code,
-                    detail=f"Ошибка Ollama: {response.text}"
-                )
-            
-            data = response.json()
-            
-            token_usage = None
-            if "prompt_eval_count" in data or "eval_count" in data:
-                prompt_tokens = data.get("prompt_eval_count", 0) or 0
-                completion_tokens = data.get("eval_count", 0) or 0
-                total = prompt_tokens + completion_tokens
-                token_usage = f"K_{prompt_tokens}+P_{completion_tokens}=T_{total}"
-            
-            return OllamaResponse(
-                response=data.get("response", ""),
-                token_usage=token_usage
-            )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Истекло время ожидания Ollama Cloud") from None
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="Ollama Cloud недоступен") from None
+
+    if not response.is_success:
+        status = response.status_code if 400 <= response.status_code < 500 else 502
+        raise HTTPException(status_code=status, detail=f"Ошибка Ollama Cloud (HTTP {response.status_code})")
+    try:
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("response"), str):
+            raise ValueError("Missing response")
+        token_usage = None
+        if "prompt_eval_count" in data or "eval_count" in data:
+            prompt_tokens = data.get("prompt_eval_count") or 0
+            completion_tokens = data.get("eval_count") or 0
+            if type(prompt_tokens) is not int or type(completion_tokens) is not int:
+                raise ValueError("Invalid token usage")
+            token_usage = f"K_{prompt_tokens}+P_{completion_tokens}=T_{prompt_tokens + completion_tokens}"
+        return OllamaResponse(response=data["response"], token_usage=token_usage)
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Некорректный ответ Ollama Cloud") from None
 
 
 @app.get("/")
@@ -380,7 +320,7 @@ async def add_dictionary_fields_bulk(fields: List[DictionaryFieldCreate], sessio
 
 
 @app.delete("/dictionary/{field_id}")
-async def delete_dictionary_field(field_id: str, session: AsyncSession = Depends(get_session)):
+async def delete_dictionary_field(field_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
     result = await session.execute(select(DictionaryField).where(DictionaryField.id == field_id))
     field = result.scalar()
     if not field:
@@ -390,27 +330,50 @@ async def delete_dictionary_field(field_id: str, session: AsyncSession = Depends
     return {"status": "deleted"}
 
 
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+
+
+async def read_upload(file: UploadFile, extensions: list[str]) -> tuple[str, bytes]:
+    filename = file.filename or ""
+    if Path(filename).suffix.lower() not in extensions:
+        raise HTTPException(status_code=415, detail=f"Форматы файлов: {', '.join(extensions)}")
+    if len(filename) > 500:
+        raise HTTPException(status_code=422, detail="Имя файла слишком длинное")
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Файл превышает лимит 16 МиБ")
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Файл превышает лимит 16 МиБ")
+    if not content:
+        raise HTTPException(status_code=422, detail="Файл пуст")
+    return filename, content
+
+
 @app.post("/dictionary/import")
 async def import_dictionary_from_excel(file: UploadFile = File(...), session: AsyncSession = Depends(get_session)):
-    content = await file.read()
-    fields_map = parse_dictionary_from_excel(content)
-    
+    _, content = await read_upload(file, [".xlsx"])
+    try:
+        fields_map = await asyncio.to_thread(parse_dictionary_from_excel, content)
+        fields = [
+            DictionaryFieldCreate(category=category, field_name=field)
+            for category, names in fields_map.items() for field in dict.fromkeys(names)
+        ]
+    except Exception:
+        raise HTTPException(status_code=422, detail="Не удалось прочитать поля справочника из XLSX") from None
+    if not fields:
+        raise HTTPException(status_code=422, detail="Не найдены поля справочника в XLSX")
+
     count = 0
-    for category, fields in fields_map.items():
-        for field in fields:
-            existing = await session.execute(
-                select(DictionaryField).where(
-                    and_(
-                        DictionaryField.category == category,
-                        DictionaryField.field_name == field
-                    )
-                )
+    for field in fields:
+        existing = await session.execute(
+            select(DictionaryField).where(
+                DictionaryField.category == field.category,
+                DictionaryField.field_name == field.field_name,
             )
-            if not existing.scalar():
-                db_field = DictionaryField(category=category, field_name=field, is_active=True)
-                session.add(db_field)
-                count += 1
-    
+        )
+        if not existing.scalar():
+            session.add(DictionaryField(**field.model_dump()))
+            count += 1
     await session.commit()
     return {"status": "ok", "imported": count}
 
@@ -451,21 +414,26 @@ async def update_category_metadata(category: str, ktru_index: str, session: Asyn
     return {"status": "ok"}
 
 
+def filter_orders_by_date(query, start_date: date | None, end_date: date | None):
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise HTTPException(status_code=422, detail="start_date must be on or before end_date")
+    if start_date is not None:
+        query = query.where(Order.processing_date >= datetime.combine(start_date, time.min))
+    if end_date is not None and end_date < date.max:
+        query = query.where(Order.processing_date < datetime.combine(end_date + timedelta(days=1), time.min))
+    return query
+
+
 @app.get("/orders", response_model=List[OrderResponse])
 async def get_orders(
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    limit: int = Query(100, le=1000),
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    limit: int = Query(100, ge=1, le=1000),
     session: AsyncSession = Depends(get_session)
 ):
     query = select(Order).options(selectinload(Order.items)).order_by(Order.processing_date.desc()).limit(limit)
     
-    if start_date:
-        start_dt = datetime.fromisoformat(start_date)
-        query = query.where(Order.processing_date >= start_dt)
-    if end_date:
-        end_dt = datetime.fromisoformat(end_date) + timedelta(days=1)
-        query = query.where(Order.processing_date <= end_dt)
+    query = filter_orders_by_date(query, start_date, end_date)
     
     result = await session.execute(query)
     return result.scalars().all()
@@ -474,39 +442,26 @@ async def get_orders(
 @app.post("/orders", response_model=OrderResponse)
 async def create_order(order: OrderCreate, session: AsyncSession = Depends(get_session)):
     db_order = Order(
-        processing_id=order.processing_id,
-        source_file=order.source_file,
-        doc_date=order.doc_date,
-        customer_name=order.customer_name,
-        customer_inn=order.customer_inn,
-        customer_address=order.customer_address,
-        other_details=order.other_details,
-        token_usage=order.token_usage,
-        total_quantity=sum(item.quantity for item in order.items)
+        **order.model_dump(exclude={"items"}),
+        total_quantity=sum(item.quantity for item in order.items),
     )
+    db_order.items = [EquipmentItem(**item.model_dump()) for item in order.items]
     session.add(db_order)
-    await session.flush()
-    
-    for item in order.items:
-        db_item = EquipmentItem(
-            order_id=db_order.id,
-            category=item.category,
-            name=item.name,
-            ktru_code=item.ktru_code,
-            quantity=item.quantity,
-            characteristics=[c.model_dump() for c in item.characteristics] if item.characteristics else None
-        )
-        session.add(db_item)
-    
-    await session.commit()
-    result = await session.execute(
-        select(Order).options(selectinload(Order.items)).where(Order.id == db_order.id)
-    )
-    return result.scalar()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        # A concurrent request can win the unique processing_id constraint.
+        if getattr(exc.orig, "sqlstate", None) == "23505" or (
+            getattr(exc.orig, "sqlite_errorname", None) == "SQLITE_CONSTRAINT_UNIQUE"
+        ):
+            raise HTTPException(status_code=409, detail="processing_id already exists") from None
+        raise
+    return db_order
 
 
 @app.get("/orders/{order_id}", response_model=OrderResponse)
-async def get_order(order_id: str, session: AsyncSession = Depends(get_session)):
+async def get_order(order_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
     result = await session.execute(
         select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
     )
@@ -536,79 +491,61 @@ async def clear_database(session: AsyncSession = Depends(get_session)):
 
 @app.post("/process-file")
 async def process_file_upload(file: UploadFile = File(...), session: AsyncSession = Depends(get_session)):
+    filename, content = await read_upload(file, get_allowed_extensions())
     try:
-        ext = os.path.splitext(file.filename)[1].lower()
-        if ext not in get_allowed_extensions():
-            raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext}")
-        
-        content = await file.read()
-        text = await parse_file(content, file.filename)
-        
-        dict_result = await session.execute(select(DictionaryField))
-        dictionary = [{"category": f.category, "field_name": f.field_name} for f in dict_result.scalars().all()]
-        
-        extracted = await extract_data_with_schema(text, dictionary)
-        
-        items = extracted.get("items", [])
-        metadata = extracted.get("metadata", {})
-        
-        enriched_items = []
-        for item in items:
-            try:
-                enrich_result = await enrich_item_with_ktru(item)
-                item["ktru_code"] = enrich_result.get("ktru_code", "")
-            except Exception as e:
-                print(f"Enrich error: {e}")
-                item["ktru_code"] = ""
-            enriched_items.append(item)
-        
-        processing_id = str(uuid.uuid4())[:8]
-        
-        total_qty = sum(item.get("quantity", 1) for item in enriched_items)
-        
-        db_order = Order(
+        text = await parse_file(content, filename)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Не удалось прочитать документ") from None
+    if not text.strip():
+        raise HTTPException(status_code=422, detail="В документе нет извлекаемого текста")
+
+    dict_result = await session.execute(select(DictionaryField))
+    dictionary = [{"category": f.category, "field_name": f.field_name} for f in dict_result.scalars().all()]
+    # Copy plain values and release the read transaction before slow provider IO.
+    await session.commit()
+    extracted = await extract_data_with_schema(text, dictionary)
+
+    items = extracted["items"]
+    metadata = extracted["metadata"]
+    if not items:
+        raise HTTPException(status_code=422, detail="В документе не найдено позиций заказа")
+
+    processing_id = uuid.uuid4().hex
+    try:
+        order = OrderCreate(
             processing_id=processing_id,
-            source_file=file.filename,
+            source_file=filename,
             doc_date=metadata.get("doc_date") or metadata.get("docDate"),
             customer_name=metadata.get("customer_name") or metadata.get("customerName"),
             customer_inn=metadata.get("customer_inn") or metadata.get("customerInn"),
             customer_address=metadata.get("customer_address") or metadata.get("customerAddress"),
             other_details=metadata.get("other_details") or metadata.get("otherDetails") or metadata.get("other"),
-            token_usage=extracted.get("token_usage", ""),
-            total_quantity=total_qty
+            token_usage=extracted["token_usage"],
+            items=items,
         )
-        session.add(db_order)
-        await session.flush()
-        
-        for item in enriched_items:
-            db_item = EquipmentItem(
-                order_id=db_order.id,
-                category=item.get("category", "Прочее"),
-                name=item.get("name", ""),
-                ktru_code=item.get("ktru_code"),
-                quantity=item.get("quantity", 1),
-                characteristics=item.get("characteristics")
-            )
-            session.add(db_item)
-        
-        await session.commit()
-        
-        return {
-            "order_id": str(db_order.id),
-            "processing_id": processing_id,
-            "source_file": file.filename,
-            "items_count": len(enriched_items),
-            "token_usage": extracted.get("token_usage", "")
-        }
-    except Exception as e:
-        print(f"Process file error: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValidationError:
+        raise HTTPException(status_code=502, detail="Некорректные данные заказа от Gemini") from None
+    for item in order.items:
+        try:
+            enriched = await enrich_item_with_ktru(item.model_dump())
+            code = enriched.get("ktru_code") if isinstance(enriched, dict) else None
+            # Optional enrichment may be absent or malformed; don't discard a
+            # validated order or stringify an invalid provider value.
+            item.ktru_code = (code[:100] or None) if isinstance(code, str) else None
+        except GeminiError:
+            item.ktru_code = None
+    db_order = await create_order(order, session)
+    return {
+        "order_id": str(db_order.id),
+        "processing_id": processing_id,
+        "source_file": filename,
+        "items_count": len(order.items),
+        "token_usage": order.token_usage,
+    }
 
 
 @app.get("/orders/{order_id}/export")
-async def export_order(order_id: str, session: AsyncSession = Depends(get_session)):
+async def export_order(order_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
     result = await session.execute(
         select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
     )
@@ -641,24 +578,19 @@ async def export_order(order_id: str, session: AsyncSession = Depends(get_sessio
     return StreamingResponse(
         io.BytesIO(content),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=order_{order.processing_id}.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''order_{quote(order.processing_id, safe='')}.xlsx"}
     )
 
 
 @app.get("/orders/export/report")
 async def export_consolidated_report(
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
     session: AsyncSession = Depends(get_session)
 ):
     query = select(Order).options(selectinload(Order.items)).order_by(Order.processing_date.desc())
     
-    if start_date:
-        start_dt = datetime.fromisoformat(start_date)
-        query = query.where(Order.processing_date >= start_dt)
-    if end_date:
-        end_dt = datetime.fromisoformat(end_date) + timedelta(days=1)
-        query = query.where(Order.processing_date <= end_dt)
+    query = filter_orders_by_date(query, start_date, end_date)
     
     result = await session.execute(query)
     orders = result.scalars().all()
@@ -704,21 +636,13 @@ async def ai_extract(request: ExtractRequest, session: AsyncSession = Depends(ge
     
     result = await extract_data_with_schema(request.content, dictionary, request.model)
     
-    items = []
-    for item in result.get("items", []):
-        items.append({
-            "category": item.get("category", "Прочее"),
-            "name": item.get("name", ""),
-            "ktru_code": None,
-            "quantity": item.get("quantity", 1),
-            "characteristics": item.get("characteristics", [])
-        })
-    
-    return ExtractResponse(
-        items=items,
-        metadata=result.get("metadata", {}),
-        token_usage=result.get("token_usage", "")
-    )
+    try:
+        items = [EquipmentItemCreate(**{**item, "ktru_code": None}) for item in result["items"]]
+        return ExtractResponse(
+            items=items, metadata=result["metadata"], token_usage=result["token_usage"],
+        )
+    except ValidationError:
+        raise HTTPException(status_code=502, detail="Некорректные данные заказа от Gemini") from None
 
 
 @app.post("/ai/enrich", response_model=EnrichResponse)
@@ -728,13 +652,13 @@ async def ai_enrich(request: EnrichRequest):
 
 
 @app.post("/ai/suggest-fields")
-async def ai_suggest_fields(category: str, model: str = "gemini-2.0-flash", session: AsyncSession = Depends(get_session)):
+async def ai_suggest_fields(category: str, model: str = DEFAULT_GEMINI_MODEL, session: AsyncSession = Depends(get_session)):
     result = await suggest_dictionary_fields(category, model)
     return {"fields": result.get("fields", []), "token_usage": result.get("token_usage", "")}
 
 
 @app.post("/ai/find-duplicates", response_model=DuplicateCheckResponse)
-async def ai_find_duplicates(request: DuplicateCheckRequest, model: str = "gemini-2.0-flash"):
+async def ai_find_duplicates(request: DuplicateCheckRequest, model: str = DEFAULT_GEMINI_MODEL):
     result = await find_duplicate_fields(request.category, request.fields, model)
     return DuplicateCheckResponse(
         groups=[{"suggested_name": g.get("suggested_name", ""), "duplicates": g.get("duplicates", [])} for g in result.get("groups", [])],
@@ -743,7 +667,7 @@ async def ai_find_duplicates(request: DuplicateCheckRequest, model: str = "gemin
 
 
 @app.get("/ai/ktru-lookup")
-async def ai_ktru_lookup(ktru_code: str, model: str = "gemini-2.0-flash"):
+async def ai_ktru_lookup(ktru_code: str, model: str = DEFAULT_GEMINI_MODEL):
     result = await fetch_raw_ktru_fields(ktru_code, model)
     return KtruLookupResponse(
         text=result.get("text", ""),
@@ -753,13 +677,13 @@ async def ai_ktru_lookup(ktru_code: str, model: str = "gemini-2.0-flash"):
 
 
 @app.get("/ai/ktru-lookup/export")
-async def export_ktru_lookup(ktru_code: str, model: str = "gemini-2.0-flash"):
+async def export_ktru_lookup(ktru_code: str, model: str = DEFAULT_GEMINI_MODEL):
     result = await fetch_raw_ktru_fields(ktru_code, model)
     content = export_ktru_lookup_to_excel(ktru_code, result.get("text", ""))
     return StreamingResponse(
         io.BytesIO(content),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=ktru_{ktru_code}.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''ktru_{quote(ktru_code, safe='')}.xlsx"}
     )
 
 
@@ -794,7 +718,7 @@ async def get_ktru_template_with_values(
 
 
 @app.post("/ai/verify-ktru-index")
-async def ai_verify_ktru_index(category: str, model: str = "gemini-2.0-flash"):
+async def ai_verify_ktru_index(category: str, model: str = DEFAULT_GEMINI_MODEL):
     result = await verify_category_ktru_index(category, model)
     return {"index": result.get("index", ""), "token_usage": result.get("token_usage", "")}
 
@@ -906,7 +830,7 @@ async def scan_ktru_codes(
 @app.get("/ktru/scanned-codes")
 async def get_scanned_codes(
     group_code: Optional[str] = None,
-    limit: int = Query(100, le=1000),
+    limit: int = Query(100, ge=1, le=1000),
     session: AsyncSession = Depends(get_session)
 ):
     """
