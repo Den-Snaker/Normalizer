@@ -501,6 +501,8 @@ async def process_file_upload(file: UploadFile = File(...), session: AsyncSessio
 
     dict_result = await session.execute(select(DictionaryField))
     dictionary = [{"category": f.category, "field_name": f.field_name} for f in dict_result.scalars().all()]
+    # Copy plain values and release the read transaction before slow provider IO.
+    await session.commit()
     extracted = await extract_data_with_schema(text, dictionary)
 
     items = extracted["items"]
@@ -526,7 +528,10 @@ async def process_file_upload(file: UploadFile = File(...), session: AsyncSessio
     for item in order.items:
         try:
             enriched = await enrich_item_with_ktru(item.model_dump())
-            item.ktru_code = enriched["ktru_code"][:100] or None
+            code = enriched.get("ktru_code") if isinstance(enriched, dict) else None
+            # Optional enrichment may be absent or malformed; don't discard a
+            # validated order or stringify an invalid provider value.
+            item.ktru_code = (code[:100] or None) if isinstance(code, str) else None
         except GeminiError:
             item.ktru_code = None
     db_order = await create_order(order, session)

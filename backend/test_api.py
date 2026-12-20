@@ -280,3 +280,40 @@ async def test_ollama_timeout_is_504(client, mock_ollama):
         "model": "fake-model", "prompt": "test", "api_key": "mock-key",
     })
     assert response.status_code == 504
+
+
+async def test_provider_wait_does_not_hold_database_connection(client, session_factory, monkeypatch):
+    from sqlalchemy import event
+    engine = session_factory.kw["bind"].sync_engine
+    active = {"connections": 0}
+    def checkout(*_): active["connections"] += 1
+    def checkin(*_): active["connections"] -= 1
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    async def extract(*_):
+        assert active["connections"] == 0
+        return {"items": [{"name": "Ноутбук", "category": "Ноутбуки", "quantity": 1}],
+                "metadata": {}, "token_usage": "fixture"}
+    async def enrich(*_):
+        assert active["connections"] == 0
+        return {"ktru_code": "26.20.11.110-00000001"}
+    monkeypatch.setattr(main, "extract_data_with_schema", extract)
+    monkeypatch.setattr(main, "enrich_item_with_ktru", enrich)
+    try:
+        response = await client.post("/process-file", files={"file": ("order.txt", b"Order fixture")})
+        assert response.status_code == 200
+    finally:
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+
+
+@pytest.mark.parametrize("optional_enrichment", [{"ktru_code": None}, {"ktru_code": 17}, {}])
+async def test_invalid_optional_enrichment_does_not_discard_valid_order(client, monkeypatch, optional_enrichment):
+    monkeypatch.setattr(main, "extract_data_with_schema", AsyncMock(return_value={
+        "items": [{"name": "Ноутбук", "category": "Ноутбуки", "quantity": 1}],
+        "metadata": {}, "token_usage": "fixture"}))
+    monkeypatch.setattr(main, "enrich_item_with_ktru", AsyncMock(return_value=optional_enrichment))
+    response = await client.post("/process-file", files={"file": ("order.txt", b"Order fixture")})
+    assert response.status_code == 200
+    saved = await client.get("/orders/" + response.json()["order_id"])
+    assert saved.status_code == 200 and saved.json()["items"][0]["ktru_code"] is None

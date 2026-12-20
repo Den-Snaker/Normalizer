@@ -1,8 +1,21 @@
 import { expect, it, vi } from 'vitest';
 import { prepareFileForProvider } from '../services/parsers';
 
-const mocks = vi.hoisted(() => ({ getDocument: vi.fn(), worker: { workerSrc: '' } }));
-vi.mock('pdfjs-dist', () => ({ GlobalWorkerOptions: mocks.worker, getDocument: mocks.getDocument }));
+const mocks = vi.hoisted(() => ({
+  getDocument: vi.fn(),
+  worker: { workerSrc: '' },
+  extractDocx: vi.fn(),
+  extractMsg: vi.fn(),
+  ops: {
+    paintImageMaskXObject: 83, paintImageMaskXObjectGroup: 84,
+    paintImageXObject: 85, paintInlineImageXObject: 86,
+    paintInlineImageXObjectGroup: 87, paintImageXObjectRepeat: 88,
+    paintImageMaskXObjectRepeat: 89, paintSolidColorImageMask: 90,
+  },
+}));
+vi.mock('pdfjs-dist', () => ({ GlobalWorkerOptions: mocks.worker, getDocument: mocks.getDocument, OPS: mocks.ops }));
+vi.mock('mammoth', () => ({ default: { extractRawText: mocks.extractDocx } }));
+vi.mock('msgreader', () => ({ default: class { getFileData() { return mocks.extractMsg(); } } }));
 vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: '/assets/local-worker.mjs' }));
 
 function fixtureFile(name: string) {
@@ -11,12 +24,13 @@ function fixtureFile(name: string) {
   return file;
 }
 
-function mockPdf(textByPage: string[]) {
-  const render = vi.fn(() => ({ promise: Promise.resolve() }));
+function mockPdf(textByPage: string[], opsByPage: number[][] = []) {
+  const render = vi.fn((_options: { viewport: { width: number; height: number } }) => ({ promise: Promise.resolve() }));
   const destroy = vi.fn();
   const getPage = vi.fn(async (pageNumber: number) => ({
     getTextContent: async () => ({ items: [{ str: textByPage[pageNumber - 1] }] }),
-    getViewport: () => ({ width: 100, height: 100 }),
+    getOperatorList: async () => ({ fnArray: opsByPage[pageNumber - 1] ?? [] }),
+    getViewport: ({ scale }: { scale: number }) => ({ width: 595 * scale, height: 842 * scale }),
     render,
   }));
   mocks.getDocument.mockReturnValueOnce({
@@ -43,10 +57,28 @@ it('keeps every page of a text PDF, even beyond the image page limit', async () 
   expect(mocks.getDocument).toHaveBeenCalledWith(expect.objectContaining({ isEvalSupported: false }));
 });
 
-it('rejects a mixed PDF instead of returning just its text cover', async () => {
+it('renders a scan even when a footer provides extractable text', async () => {
+  const { render } = mockPdf(['Страница 1'], [[mocks.ops.paintImageXObject]]);
+  mockCanvas();
+  await expect(prepareFileForProvider(fixtureFile('stamped.pdf'), 'ollama')).resolves.toHaveLength(1);
+  expect(render).toHaveBeenCalledOnce();
+  const viewport = render.mock.calls[0]?.[0]?.viewport;
+  expect(viewport?.height).toBeCloseTo(2048);
+  expect(viewport?.width).toBeGreaterThan(595);
+});
+
+it('renders all pages of a mixed PDF, including the text cover', async () => {
   const { render, destroy } = mockPdf(['Обложка', '   ']);
-  await expect(prepareFileForProvider(fixtureFile('mixed.pdf'), 'ollama'))
-    .rejects.toThrow(/Gemini.*OCR/);
+  mockCanvas();
+  await expect(prepareFileForProvider(fixtureFile('mixed.pdf'), 'ollama')).resolves.toHaveLength(2);
+  expect(render).toHaveBeenCalledTimes(2);
+  expect(destroy).toHaveBeenCalledOnce();
+});
+
+it('rejects a mixed PDF over the raster limit, even with text on every page', async () => {
+  const { render, destroy } = mockPdf(Array(6).fill('Штамп'), [[], [], [], [], [], [mocks.ops.paintInlineImageXObject]]);
+  await expect(prepareFileForProvider(fixtureFile('mixed-long.pdf'), 'ollama'))
+    .rejects.toThrow(/6 страниц.*лимит.*5/);
   expect(render).not.toHaveBeenCalled();
   expect(destroy).toHaveBeenCalledOnce();
 });
@@ -91,4 +123,27 @@ it('rejects empty and unsupported files without invoking any provider', async ()
   await expect(prepareFileForProvider(new File([], 'empty.pdf'), 'google')).rejects.toThrow('Файл пуст');
   await expect(prepareFileForProvider(fixtureFile('document.bin'), 'ollama')).rejects.toThrow('Формат файла');
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it('rejects binary DOC and asks for conversion', async () => {
+  await expect(prepareFileForProvider(fixtureFile('order.DOC'), 'ollama')).rejects.toThrow(/DOC.*пересохраните.*DOCX/i);
+});
+
+it('rejects a DOCX with no extractable text', async () => {
+  mocks.extractDocx.mockResolvedValueOnce({ value: '\n ' });
+  await expect(prepareFileForProvider(fixtureFile('empty.docx'), 'google')).rejects.toThrow(/нет.*текста/i);
+});
+
+it('rejects an MSG with no extractable text', async () => {
+  mocks.extractMsg.mockReturnValueOnce({ body: ' ', subject: ' ', recipients: [{}], attachments: [{}] });
+  await expect(prepareFileForProvider(fixtureFile('empty.msg'), 'google')).rejects.toThrow(/нет.*текста/i);
+});
+
+it('rejects an XLSX with no nonblank cells', async () => {
+  const XLSX = await import('xlsx');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([[' ']]));
+  const file = new File(['test'], 'empty.xlsx');
+  Object.defineProperty(file, 'arrayBuffer', { value: async () => XLSX.write(book, { type: 'array', bookType: 'xlsx' }) });
+  await expect(prepareFileForProvider(file, 'google')).rejects.toThrow(/нет.*данных/i);
 });

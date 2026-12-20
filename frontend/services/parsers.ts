@@ -34,14 +34,22 @@ const toInlineFile = (file: File, mimeType: string): Promise<InlineFile> =>
   });
 
 const MAX_SCAN_PAGES = 5;
+const MAX_IMAGE_EDGE = 2048;
 
-const extractPdfTextPages = async (pdf: PDFDocumentProxy): Promise<string[]> => {
+// A footer or stamp can provide text while the actual page content is a scan.
+const extractTextOnlyPdf = async (
+  pdf: PDFDocumentProxy,
+  imageOps: ReadonlySet<number>,
+): Promise<string[] | null> => {
   const pages: string[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
     const text = content.items.map(item => 'str' in item ? item.str : '').join(' ').trim();
-    if (text) pages.push(`--- Страница ${i} ---\n${text}`);
+    if (!text) return null;
+    const { fnArray } = await page.getOperatorList();
+    if (fnArray.some(op => imageOps.has(op))) return null;
+    pages.push(`--- Страница ${i} ---\n${text}`);
   }
   return pages;
 };
@@ -51,12 +59,14 @@ const renderPdfImages = async (pdf: PDFDocumentProxy): Promise<InlineFile[]> => 
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const size = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: Math.min(1, 2048 / Math.max(size.width, size.height)) });
+    const edge = Math.max(size.width, size.height);
+    if (!Number.isFinite(edge) || edge <= 0) throw new Error('Некорректный размер страницы PDF.');
+    const viewport = page.getViewport({ scale: MAX_IMAGE_EDGE / edge });
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
     if (!context) throw new Error('В браузере нет поддержки Canvas.');
-    canvas.width = Math.max(1, Math.ceil(viewport.width));
-    canvas.height = Math.max(1, Math.ceil(viewport.height));
+    canvas.width = Math.max(1, Math.min(MAX_IMAGE_EDGE, Math.ceil(viewport.width)));
+    canvas.height = Math.max(1, Math.min(MAX_IMAGE_EDGE, Math.ceil(viewport.height)));
     await page.render({ canvasContext: context, viewport }).promise;
     images.push({ data: canvas.toDataURL('image/jpeg', 0.7).split(',')[1], mimeType: 'image/jpeg' });
   }
@@ -79,17 +89,18 @@ export const prepareFileForProvider = async (
     });
     try {
       const pdf = await loadingTask.promise;
-      const pagesWithText = await extractPdfTextPages(pdf);
-      if (pagesWithText.length === pdf.numPages && pagesWithText.length > 0) {
-        return `[Тип файла: PDF]\n${pagesWithText.join('\n')}`;
-      }
-      if (pagesWithText.length > 0) {
-        throw new Error('В PDF есть страницы с текстом и страницы без извлекаемого текста. ' +
-          'Выберите Google Gemini или распознайте сканированные страницы с помощью OCR и загрузите PDF заново.');
-      }
+      const { OPS } = pdfjs;
+      const imageOps = new Set([
+        OPS.paintImageXObject, OPS.paintImageXObjectRepeat,
+        OPS.paintInlineImageXObject, OPS.paintInlineImageXObjectGroup,
+        OPS.paintImageMaskXObject, OPS.paintImageMaskXObjectGroup,
+        OPS.paintImageMaskXObjectRepeat, OPS.paintSolidColorImageMask,
+      ]);
+      const pages = await extractTextOnlyPdf(pdf, imageOps);
+      if (pages?.length) return `[Тип файла: PDF]\n${pages.join('\n')}`;
       if (pdf.numPages > MAX_SCAN_PAGES) {
-        throw new Error(`В PDF без извлекаемого текста ${pdf.numPages} страниц; лимит — ${MAX_SCAN_PAGES}. ` +
-          `Выберите Google Gemini или разделите файл на части по ${MAX_SCAN_PAGES} страниц.`);
+        throw new Error(`PDF требует обработки как изображения: ${pdf.numPages} страниц; лимит — ${MAX_SCAN_PAGES}. ` +
+          `Используйте Google Gemini, экспортируйте распознанный OCR текст в TXT/DOCX или разделите PDF на части по ${MAX_SCAN_PAGES} страниц.`);
       }
       return await renderPdfImages(pdf);
     } finally {
@@ -108,6 +119,7 @@ export const prepareFileForProvider = async (
     try {
       const arrayBuffer = await file.arrayBuffer();
       const result = await mammoth.extractRawText({ arrayBuffer });
+      if (!result.value.trim()) throw new Error('В документе нет извлекаемого текста.');
       return `[Тип файла: DOCX]\n${result.value}`;
     } catch (e: any) {
       throw new Error(`Ошибка чтения DOCX: ${e.message}`);
@@ -116,21 +128,7 @@ export const prepareFileForProvider = async (
 
   // Обработка DOC (Legacy Microsoft Word 97-2003)
   if (ext === 'doc') {
-    try {
-      const arrayBuffer = await file.arrayBuffer();
-      const decoder = new TextDecoder('windows-1251');
-      const rawText = decoder.decode(arrayBuffer);
-      const cleanText = rawText.replace(/[^а-яА-ЯёЁa-zA-Z0-9\s\.,\-:;%\/№"()]/g, ' ');
-      const finalString = cleanText.replace(/\s+/g, ' ').trim();
-      
-      if (finalString.length < 50) {
-        throw new Error("Не удалось извлечь текст (файл может быть изображением внутри документа)");
-      }
-
-      return `[Тип файла: DOC (экспериментальное чтение)]\n${finalString}`;
-    } catch (e: any) {
-      throw new Error(`Ошибка чтения DOC: ${e.message}. Попробуйте пересохранить файл в DOCX.`);
-    }
+    throw new Error('Двоичный формат DOC не поддерживается. Пересохраните файл в DOCX.');
   }
 
   // Обработка MSG (Outlook)
@@ -142,15 +140,17 @@ export const prepareFileForProvider = async (
       const fileData = reader.getFileData();
       if (fileData.error) throw new Error(fileData.error);
       
-      let content = `[Тип файла: MSG]\n`;
-      if (fileData.subject) content += `Тема: ${fileData.subject}\n`;
-      if (fileData.senderName) content += `От: ${fileData.senderName}\n`;
-      if (fileData.recipients && fileData.recipients.length > 0) {
-        content += `Кому: ${fileData.recipients.map((r: any) => r.name || r.email).join(', ')}\n`;
-      }
-      content += `\n${fileData.body || ''}`;
-      
-      return content;
+      const subject = fileData.subject?.trim();
+      const sender = fileData.senderName?.trim();
+      const recipients = fileData.recipients?.map((r: { name?: string; email?: string }) =>
+        r.name?.trim() || r.email?.trim()).filter(Boolean).join(', ');
+      const body = fileData.body?.trim();
+      const parts = [
+        subject && `Тема: ${subject}`, sender && `От: ${sender}`,
+        recipients && `Кому: ${recipients}`, body,
+      ].filter(Boolean);
+      if (!parts.length) throw new Error('В письме нет извлекаемого текста.');
+      return `[Тип файла: MSG]\n${parts.join('\n')}`;
     } catch (e: any) {
       throw new Error(`Ошибка чтения MSG: ${e.message}`);
     }
@@ -175,6 +175,7 @@ export const prepareFileForProvider = async (
           if (text) lines.push(text);
         });
       });
+      if (!lines.length) throw new Error('В книге нет данных: все ячейки пусты.');
       return `[Тип файла: XLSX]\n${lines.join('\n')}`;
     } catch (e: any) {
       throw new Error(`Ошибка чтения XLS/XLSX: ${e.message}`);
