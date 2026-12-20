@@ -33,7 +33,9 @@ const toInlineFile = (file: File, mimeType: string): Promise<InlineFile> =>
     reader.readAsDataURL(file);
   });
 
-const extractPdfText = async (pdf: PDFDocumentProxy): Promise<string> => {
+const MAX_SCAN_PAGES = 5;
+
+const extractPdfTextPages = async (pdf: PDFDocumentProxy): Promise<string[]> => {
   const pages: string[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
@@ -41,12 +43,12 @@ const extractPdfText = async (pdf: PDFDocumentProxy): Promise<string> => {
     const text = content.items.map(item => 'str' in item ? item.str : '').join(' ').trim();
     if (text) pages.push(`--- Страница ${i} ---\n${text}`);
   }
-  return pages.length ? `[Тип файла: PDF]\n${pages.join('\n')}` : '';
+  return pages;
 };
 
 const renderPdfImages = async (pdf: PDFDocumentProxy): Promise<InlineFile[]> => {
   const images: InlineFile[] = [];
-  for (let i = 1; i <= Math.min(pdf.numPages, 5); i++) {
+  for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const size = page.getViewport({ scale: 1 });
     const viewport = page.getViewport({ scale: Math.min(1, 2048 / Math.max(size.width, size.height)) });
@@ -77,8 +79,19 @@ export const prepareFileForProvider = async (
     });
     try {
       const pdf = await loadingTask.promise;
-      const text = await extractPdfText(pdf);
-      return text || await renderPdfImages(pdf);
+      const pagesWithText = await extractPdfTextPages(pdf);
+      if (pagesWithText.length === pdf.numPages && pagesWithText.length > 0) {
+        return `[Тип файла: PDF]\n${pagesWithText.join('\n')}`;
+      }
+      if (pagesWithText.length > 0) {
+        throw new Error('В PDF есть страницы с текстом и страницы без извлекаемого текста. ' +
+          'Выберите Google Gemini или распознайте сканированные страницы с помощью OCR и загрузите PDF заново.');
+      }
+      if (pdf.numPages > MAX_SCAN_PAGES) {
+        throw new Error(`В PDF без извлекаемого текста ${pdf.numPages} страниц; лимит — ${MAX_SCAN_PAGES}. ` +
+          `Выберите Google Gemini или разделите файл на части по ${MAX_SCAN_PAGES} страниц.`);
+      }
+      return await renderPdfImages(pdf);
     } finally {
       await loadingTask.destroy();
     }

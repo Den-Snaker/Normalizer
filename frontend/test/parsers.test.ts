@@ -11,44 +11,71 @@ function fixtureFile(name: string) {
   return file;
 }
 
-it('keeps short, readable PDFs as text and never uses a remote worker', async () => {
-  const getTextContent = vi.fn(async () => ({ items: [{ str: 'Ноутбук' }] }));
+function mockPdf(textByPage: string[]) {
+  const render = vi.fn(() => ({ promise: Promise.resolve() }));
   const destroy = vi.fn();
-  const render = vi.fn();
+  const getPage = vi.fn(async (pageNumber: number) => ({
+    getTextContent: async () => ({ items: [{ str: textByPage[pageNumber - 1] }] }),
+    getViewport: () => ({ width: 100, height: 100 }),
+    render,
+  }));
   mocks.getDocument.mockReturnValueOnce({
-    promise: Promise.resolve({ numPages: 1, getPage: async () => ({ getTextContent, render }) }),
+    promise: Promise.resolve({ numPages: textByPage.length, getPage }),
     destroy,
   });
+  return { render, destroy };
+}
+
+function mockCanvas() {
+  const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as any);
+  vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,dGVzdA==');
+  return context;
+}
+
+it('keeps every page of a text PDF, even beyond the image page limit', async () => {
+  const { render, destroy } = mockPdf(['Ноутбук', '2', '3', '4', '5', 'Монитор']);
   const output = await prepareFileForProvider(fixtureFile('document.PDF'), 'ollama');
-  expect(output).toContain('Ноутбук');
+  expect(output).toBe('[Тип файла: PDF]\n' +
+    ['Ноутбук', '2', '3', '4', '5', 'Монитор'].map((text, i) => `--- Страница ${i + 1} ---\n${text}`).join('\n'));
   expect(render).not.toHaveBeenCalled();
   expect(destroy).toHaveBeenCalledOnce();
   expect(mocks.worker.workerSrc).toBe('/assets/local-worker.mjs');
   expect(mocks.getDocument).toHaveBeenCalledWith(expect.objectContaining({ isEvalSupported: false }));
 });
 
-it('renders at most five pages when a PDF has no text', async () => {
-  const render = vi.fn(() => ({ promise: Promise.resolve() }));
-  const destroy = vi.fn();
-  const getPage = vi.fn(async () => ({
-    getTextContent: async () => ({ items: [] }),
-    getViewport: () => ({ width: 100, height: 100 }),
-    render,
-  }));
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as any);
-  vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,dGVzdA==');
-  mocks.getDocument.mockReturnValueOnce({ promise: Promise.resolve({ numPages: 7, getPage }), destroy });
+it('rejects a mixed PDF instead of returning just its text cover', async () => {
+  const { render, destroy } = mockPdf(['Обложка', '   ']);
+  await expect(prepareFileForProvider(fixtureFile('mixed.pdf'), 'ollama'))
+    .rejects.toThrow(/Gemini.*OCR/);
+  expect(render).not.toHaveBeenCalled();
+  expect(destroy).toHaveBeenCalledOnce();
+});
 
-  const images = await prepareFileForProvider(fixtureFile('image.pdf'), 'openrouter');
+it('rejects a six-page scan before rasterizing or dropping any pages', async () => {
+  const { render, destroy } = mockPdf(Array(6).fill(''));
+  const canvas = mockCanvas();
+  await expect(prepareFileForProvider(fixtureFile('long-scan.pdf'), 'openrouter'))
+    .rejects.toThrow(/6 страниц.*лимит.*5/);
+  expect(canvas).not.toHaveBeenCalled();
+  expect(render).not.toHaveBeenCalled();
+  expect(destroy).toHaveBeenCalledOnce();
+});
+
+it('renders every page of a five-page scan', async () => {
+  const { render, destroy } = mockPdf(Array(5).fill(''));
+  mockCanvas();
+  const images = await prepareFileForProvider(fixtureFile('scan.pdf'), 'openrouter');
   expect(Array.isArray(images)).toBe(true);
   expect(images).toHaveLength(5);
   expect(render).toHaveBeenCalledTimes(5);
   expect(destroy).toHaveBeenCalledOnce();
 });
 
-it('sends a Google PDF directly as inline PDF data', async () => {
+it('sends a Google PDF directly as inline PDF data without opening PDF.js', async () => {
+  const previousCalls = mocks.getDocument.mock.calls.length;
   await expect(prepareFileForProvider(fixtureFile('document.pdf'), 'google'))
-    .resolves.toMatchObject({ mimeType: 'application/pdf', data: expect.any(String) });
+    .resolves.toEqual({ mimeType: 'application/pdf', data: btoa('mock document') });
+  expect(mocks.getDocument).toHaveBeenCalledTimes(previousCalls);
 });
 
 it('parses synthetic XLSX rows with the bundled spreadsheet reader', async () => {
