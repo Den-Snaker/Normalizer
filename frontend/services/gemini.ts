@@ -1,6 +1,7 @@
 import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
 import { EquipmentCategory, DictionaryField, EquipmentItem, OrderMetadata, LLMConfig, Characteristic } from "../types";
-import { getDbConfig, getApiUrl } from "./db";
+import { getDbConfig } from "./db";
+import { requestOllama } from "./ollama";
 import { addLog } from "./logger";
 
 // Helper for generic token usage format
@@ -239,7 +240,7 @@ interface GenerateOptions {
   systemPrompt?: string;
   temperature?: number;
   useGrounding?: boolean;
-  inlineData?: { data: string; mimeType: string };
+  inlineData?: { data: string; mimeType: string } | { data: string; mimeType: string }[];
   schema?: any; // Google Schema Object
 }
 
@@ -248,7 +249,7 @@ async function generateCompletion(
   options?: GenerateOptions
 ): Promise<LLMResponse> {
   const config = getDbConfig().llm;
-  addLog('info', `[LLM] Запрос к ${config.provider}`, { prompt: prompt.substring(0, 200) + '...', options });
+  addLog('info', `[LLM] Запрос к ${config.provider}`);
 
   try {
     let response: LLMResponse;
@@ -265,21 +266,21 @@ async function generateCompletion(
       default:
         throw new Error("Неизвестный AI провайдер");
     }
-    addLog('info', `[LLM] Успешный ответ от ${config.provider}`, { tokenUsage: response.tokenUsage, responseText: response.text.substring(0, 200) + '...' });
+    addLog('info', `[LLM] Успешный ответ от ${config.provider}`, { tokenUsage: response.tokenUsage });
     return response;
   } catch (error: any) {
-    addLog('error', `[LLM] Ошибка от ${config.provider}: ${error.message}`, error);
+    addLog('error', `[LLM] Ошибка от ${config.provider}`);
     throw error;
   }
 }
 
 // Rate limiter для Google Gemini Free Tier (для платного аккаунта можно отключить)
 let lastGeminiRequestTime = 0;
-const GEMINI_MIN_INTERVAL_MS = process.env.GEMINI_FREE_TIER ? 2000 : 500; // 500ms для платного
+const GEMINI_MIN_INTERVAL_MS = 500; // Локальная пауза, не гарантия квоты
 
 async function generateGoogle(prompt: string, config: LLMConfig, options?: GenerateOptions): Promise<LLMResponse> {
-  const apiKey = config.googleApiKey || process.env.API_KEY || '';
-  if (!apiKey) throw new Error("API key is missing. Please provide a valid API key in settings or .env.local");
+  const apiKey = config.googleApiKey.trim();
+  if (!apiKey) throw new Error("API key is missing. Please provide a valid API key in settings");
   
   // Rate limiting (минимум для платного аккаунта)
   const timeSinceLastRequest = Date.now() - lastGeminiRequestTime;
@@ -290,7 +291,7 @@ async function generateGoogle(prompt: string, config: LLMConfig, options?: Gener
   lastGeminiRequestTime = Date.now();
   
   const ai = new GoogleGenAI({ apiKey });
-  const modelName = config.googleModel || 'gemini-3.1-pro-preview';
+  const modelName = config.googleModel || 'gemini-3.6-flash';
 
   const parts: any[] = [];
   
@@ -357,8 +358,8 @@ async function generateGoogle(prompt: string, config: LLMConfig, options?: Gener
 }
 
 async function generateOpenRouter(prompt: string, config: LLMConfig, options?: GenerateOptions): Promise<LLMResponse> {
-  const apiKey = config.openrouterApiKey || process.env.OPENROUTER_API_KEY || '';
-  if (!apiKey) throw new Error("API key is missing. Please provide a valid OpenRouter API key in settings or .env.local");
+  const apiKey = config.openrouterApiKey.trim();
+  if (!apiKey) throw new Error("API key is missing. Please provide a valid OpenRouter API key in settings");
 
   const modelName = config.openrouterModel || 'qwen/qwen3-235b-a22b-thinking-2507:free';
   
@@ -411,8 +412,7 @@ async function generateOpenRouter(prompt: string, config: LLMConfig, options?: G
   });
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`OpenRouter Error ${response.status}: ${errText}`);
+    throw new Error(`Ошибка OpenRouter (HTTP ${response.status})`);
   }
 
   const data = await response.json();
@@ -425,67 +425,18 @@ async function generateOpenRouter(prompt: string, config: LLMConfig, options?: G
 }
 
 async function generateOllama(prompt: string, config: LLMConfig, options?: GenerateOptions): Promise<LLMResponse> {
-  const isCloud = config.ollamaMode === 'cloud';
-  
-  let endpoint: string;
-  let headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  
-  if (isCloud) {
-    const currentHost = window.location.hostname;
-    const apiHost = (currentHost !== 'localhost' && currentHost !== '127.0.0.1') ? currentHost : 'localhost';
-    endpoint = `http://${apiHost}:8000`;
-  } else {
-    // Для локального Ollama - прямой запрос
-    endpoint = config.ollamaEndpoint || 'http://localhost:11434';
-    if (endpoint.endsWith('/')) endpoint = endpoint.slice(0, -1);
-  }
-  
-  const modelName = isCloud ? config.ollamaCloudModel : config.ollamaLocalModel;
   const fullPrompt = options?.systemPrompt ? `${options.systemPrompt}\n\n${prompt}` : prompt;
+  const images = options?.inlineData
+    ? (Array.isArray(options.inlineData) ? options.inlineData : [options.inlineData]).map(image => image.data)
+    : undefined;
 
-  const body: any = {
-    model: modelName,
+  const data = await requestOllama(config, {
     prompt: fullPrompt,
-    stream: false,
-    options: {
-      temperature: options?.temperature ?? 0.7
-    }
-  };
-
-  if (options?.jsonMode) {
-    body.format = 'json';
-  }
-
-  // Изображения отправляем во все модели - если модель не поддерживает, вернёт ошибку
-  if (options?.inlineData) {
-    body.images = Array.isArray(options.inlineData) 
-      ? options.inlineData.map(img => img.data)
-      : [options.inlineData.data];
-  }
-
-  // Для Ollama Cloud API ключ ОБЯЗАТЕЛЬНО должен быть указан пользователем
-  // Мы НЕ используем env переменную для безопасности
-  if (isCloud) {
-    const ollamaApiKey = config.ollamaCloudApiKey;
-    if (!ollamaApiKey) {
-      throw new Error('API ключ Ollama Cloud не указан. Введите ключ в настройках приложения.');
-    }
-    body.api_key = ollamaApiKey;
-  }
-
-  const response = await fetch(`${endpoint}/ollama/generate`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body)
+    options: { temperature: options?.temperature ?? 0.7 },
+    ...(options?.jsonMode ? { format: 'json' } : {}),
+    ...(images ? { images } : {}),
   });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Ошибка от ollama: ${errText || response.status}`);
-  }
-
-  const data = await response.json();
-  
   return {
     text: data.response || "",
     tokenUsage: data.token_usage || formatOllamaTokenUsage(data)

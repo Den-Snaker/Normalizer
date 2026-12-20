@@ -1,7 +1,7 @@
 import Dexie, { type Table } from 'dexie';
-import { EquipmentCategory, DictionaryField, OrderMetadata, EquipmentItem } from '../types';
+import { EquipmentCategory, DictionaryField, OrderMetadata, EquipmentItem, LLMConfig } from '../types';
 import { CATEGORIES_CONFIG, CATEGORY_KTRU_INDICES } from '../constants.tsx';
-import { initializeApp, getApps, deleteApp, FirebaseApp } from 'firebase/app';
+import { initializeApp, deleteApp, type FirebaseApp, type FirebaseOptions } from 'firebase/app';
 import { 
   getFirestore, 
   collection, 
@@ -17,7 +17,9 @@ import {
 
 const DB_CONFIG_KEY = 'ktru_db_config_enc';
 
-let sessionPassword = '';
+type LLMKeys = Pick<LLMConfig, 'googleApiKey' | 'openrouterApiKey' | 'ollamaCloudApiKey'>;
+const NO_LLM_KEYS: LLMKeys = { googleApiKey: '', openrouterApiKey: '', ollamaCloudApiKey: '' };
+let sessionKeys = { ...NO_LLM_KEYS, ktru44Token: '', ktru44ShortToken: '' };
 
 // Тип хранилища: Классический API (Postgres) или Serverless (Firebase)
 export type StorageType = 'postgres_api' | 'firebase';
@@ -26,10 +28,7 @@ export interface DBConfig {
   type: StorageType;
   // Postgres fields
   host: string;
-  dbName: string;
   port: string;
-  user: string;
-  useProxy: boolean;
   
   // Firebase fields
   firebaseApiKey: string;
@@ -40,50 +39,33 @@ export interface DBConfig {
   firebaseAppId: string;
 
   // Common
-  password: string; // Used for Postgres pass or encryption key
   model: string;
   ktruSource: 'zakupki.gov.ru' | 'zakupki44fz.ru';
   ktru44Token: string;
   ktru44ShortToken: string;
 
   // LLM Config
-  llm: {
-    provider: 'google' | 'openrouter' | 'ollama';
-    googleApiKey: string;
-    googleModel: string;
-    openrouterApiKey: string;
-    openrouterModel: string;
-    ollamaMode: 'local' | 'cloud';
-    ollamaLocalModel: string;
-    ollamaLocalModels: string[];
-    ollamaCloudModel: string;
-    ollamaCloudApiKey: string;
-    ollamaEndpoint: string;
-  };
+  llm: LLMConfig;
 }
 
 const DEFAULT_CONFIG: DBConfig = {
   type: 'postgres_api',
   host: 'localhost',
   port: '8000',
-  dbName: 'ktru_db',
-  user: 'postgres',
-  password: '',
-  useProxy: false,
   firebaseApiKey: "",
   firebaseAuthDomain: "",
   firebaseProjectId: "",
   firebaseStorageBucket: "",
   firebaseMessagingSenderId: "",
   firebaseAppId: "",
-  model: 'gemini-3.1-pro-preview',
+  model: 'gemini-3.6-flash',
   ktruSource: 'zakupki.gov.ru',
   ktru44Token: '',
   ktru44ShortToken: '',
   llm: {
     provider: 'google',
     googleApiKey: '',
-    googleModel: 'gemini-3.1-pro-preview',
+    googleModel: 'gemini-3.6-flash',
     openrouterApiKey: '',
     openrouterModel: 'qwen/qwen3-235b-a22b-thinking-2507:free',
     ollamaMode: 'local',
@@ -113,132 +95,114 @@ const orderConverter = {
 };
 
 // --- Firebase Init Helpers ---
-let firebaseDb: Firestore | null = null;
+type FirebaseStorage = { app: FirebaseApp; db: Firestore; configKey: string };
+let activeFirebase: FirebaseStorage | null = null;
+let firebaseInstance = 0;
 
-const initFirebase = (config?: DBConfig): Firestore | null => {
-  const cfg = config || getDbConfig();
-  
-  if (cfg.type !== 'firebase' || !cfg.firebaseApiKey || !cfg.firebaseProjectId) {
-    return null;
-  }
+const firebaseOptions = (cfg: DBConfig): FirebaseOptions | null =>
+  cfg.type === 'firebase' && cfg.firebaseApiKey && cfg.firebaseProjectId ? {
+    apiKey: cfg.firebaseApiKey,
+    authDomain: cfg.firebaseAuthDomain,
+    projectId: cfg.firebaseProjectId,
+    storageBucket: cfg.firebaseStorageBucket,
+    messagingSenderId: cfg.firebaseMessagingSenderId,
+    appId: cfg.firebaseAppId,
+  } : null;
 
-  // Если база уже инициализирована с теми же ключами, возвращаем её
-  // Но только если config не был явно передан (т.е. не проверяем новые credentials)
-  if (!config && firebaseDb) return firebaseDb;
-
+const initFirebase = (options: FirebaseOptions): FirebaseStorage => {
+  // Own named instances only; never reuse or delete another integration's app.
+  const app = initializeApp(options, `normalizer-storage-${++firebaseInstance}`);
   try {
-    const firebaseConfig = {
-      apiKey: cfg.firebaseApiKey,
-      authDomain: cfg.firebaseAuthDomain,
-      projectId: cfg.firebaseProjectId,
-      storageBucket: cfg.firebaseStorageBucket,
-      messagingSenderId: cfg.firebaseMessagingSenderId,
-      appId: cfg.firebaseAppId
-    };
+    return { app, db: getFirestore(app), configKey: JSON.stringify(options) };
+  } catch (error) {
+    void deleteApp(app).catch(() => undefined);
+    throw error;
+  }
+};
 
-    let app: FirebaseApp;
-    const existingApps = getApps();
-    
-    if (existingApps.length === 0) {
-      app = initializeApp(firebaseConfig);
-    } else {
-      app = existingApps[0];
-    }
-
-    // Инициализация Firestore Lite. 
-    // Ошибка 'Service not available' возникала из-за конфликта версий в importmap.
-    const dbInstance = getFirestore(app);
-    if (!dbInstance) {
-      throw new Error("Не удалось создать экземпляр Firestore.");
-    }
-    
-    firebaseDb = dbInstance;
-    console.log("Firebase успешно инициализирован для проекта:", cfg.firebaseProjectId);
-    return firebaseDb;
-  } catch (e: any) {
-    console.error("Ошибка инициализации Firebase:", e.message);
-    firebaseDb = null;
+const getFirebase = (config: DBConfig): Firestore | null => {
+  const options = firebaseOptions(config);
+  if (!options) return null;
+  if (activeFirebase?.configKey === JSON.stringify(options)) return activeFirebase.db;
+  try {
+    const previous = activeFirebase;
+    activeFirebase = initFirebase(options);
+    if (previous) void deleteApp(previous.app).catch(() => undefined);
+    return activeFirebase.db;
+  } catch {
     return null;
   }
 };
 
 // --- Config Management ---
 
-const encryptConfig = (config: Omit<DBConfig, 'password'>): string => {
-  try {
-    const json = JSON.stringify(config);
-    return btoa(encodeURIComponent(json)); 
-  } catch (e) {
-    console.error("Encryption failed", e);
-    return "";
-  }
+// Keep the legacy Base64 format for settings compatibility. It is not encryption.
+const encodeConfig = (config: DBConfig): string => btoa(encodeURIComponent(JSON.stringify(config)));
+
+const publicConfig = (config: DBConfig): DBConfig => ({
+  ...config, ktru44Token: '', ktru44ShortToken: '',
+  llm: { ...config.llm, ...NO_LLM_KEYS },
+});
+
+const decodeConfig = (encoded: string): DBConfig => {
+  const raw = JSON.parse(decodeURIComponent(atob(encoded)));
+  const config = {
+    ...DEFAULT_CONFIG,
+    ...Object.fromEntries(Object.keys(DEFAULT_CONFIG).filter(k => raw[k] !== undefined).map(k => [k, raw[k]])),
+    llm: {
+      ...DEFAULT_CONFIG.llm,
+      ...Object.fromEntries(Object.keys(DEFAULT_CONFIG.llm).filter(k => raw.llm?.[k] !== undefined).map(k => [k, raw.llm[k]])),
+    },
+  };
+  return publicConfig(config);
 };
 
-const decryptConfig = (encrypted: string): DBConfig => {
-  try {
-    const json = decodeURIComponent(atob(encrypted));
-    const parsed = JSON.parse(json);
-    return { ...DEFAULT_CONFIG, ...parsed, password: '' };
-  } catch (e) {
-    console.warn("Decryption failed, using default config");
-    return DEFAULT_CONFIG;
-  }
-};
-
-/**
- * Вызывается кнопкой "Сохранить настройки" в App.tsx
- */
+/** Persist only non-secret settings; credentials stay in this tab until reload. */
 export const saveDbConfig = async (config: DBConfig) => {
-  sessionPassword = config.password;
-  const configToStore = { ...config, password: '' };
-  const encrypted = encryptConfig(configToStore);
-  localStorage.setItem(DB_CONFIG_KEY, encrypted);
-  
-  // СБРОС: Уничтожаем старый инстанс базы
-  firebaseDb = null;
-  
-  // Принудительная очистка всех Firebase приложений перед новой инициализацией
-  const apps = getApps();
-  for (const app of apps) {
-    try {
-      await deleteApp(app);
-      console.log("Старое приложение Firebase удалено для перенастройки.");
-    } catch (err) {
-      console.warn("Не удалось удалить приложение:", err);
-    }
-  }
-  
-  if (config.type === 'firebase') {
-    // Сразу пробуем инициализировать заново с новыми ключами
-    initFirebase(); 
+  sessionKeys = {
+    googleApiKey: config.llm.googleApiKey,
+    openrouterApiKey: config.llm.openrouterApiKey,
+    ollamaCloudApiKey: config.llm.ollamaCloudApiKey,
+    ktru44Token: config.ktru44Token,
+    ktru44ShortToken: config.ktru44ShortToken,
+  };
+  localStorage.setItem(DB_CONFIG_KEY, encodeConfig(publicConfig(config)));
+
+  const options = firebaseOptions(config);
+  if (activeFirebase && (!options || activeFirebase.configKey !== JSON.stringify(options))) {
+    const previous = activeFirebase;
+    activeFirebase = null;
+    await deleteApp(previous.app).catch(() => undefined);
   }
 };
 
 export const getDbConfig = (): DBConfig => {
   const stored = localStorage.getItem(DB_CONFIG_KEY);
-  const config = stored ? decryptConfig(stored) : DEFAULT_CONFIG;
-  return { ...DEFAULT_CONFIG, ...config, password: sessionPassword };
+  let config = DEFAULT_CONFIG;
+  if (stored) {
+    try {
+      config = decodeConfig(stored);
+      const sanitized = encodeConfig(config);
+      if (sanitized !== stored) localStorage.setItem(DB_CONFIG_KEY, sanitized);
+    } catch {
+      console.warn('Не удалось прочитать сохранённые настройки.');
+    }
+  }
+  const { ktru44Token, ktru44ShortToken, ...llmKeys } = sessionKeys;
+  return { ...config, ktru44Token, ktru44ShortToken, llm: { ...config.llm, ...llmKeys } };
 };
 
-export const setSessionPassword = (password: string) => {
-  sessionPassword = password;
-};
-
-export const importConfigFromText = (encrypted: string): DBConfig => {
+export const importConfigFromText = (encoded: string): DBConfig => {
   try {
-    const json = decodeURIComponent(atob(encrypted));
-    const config = JSON.parse(json);
-    return { ...DEFAULT_CONFIG, ...config, password: '' } as DBConfig;
-  } catch (e) {
-    console.error(e);
+    return decodeConfig(encoded);
+  } catch {
     throw new Error("Не удалось прочитать файл настроек.");
   }
 };
 
 export const exportConfigToFile = (config: DBConfig) => {
-  const configToExport = { ...config, password: '' };
-  const encrypted = encryptConfig(configToExport);
-  const blob = new Blob([encrypted], { type: 'text/plain' });
+  const encoded = encodeConfig(publicConfig(config));
+  const blob = new Blob([encoded], { type: 'text/plain' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -251,27 +215,16 @@ export const exportConfigToFile = (config: DBConfig) => {
 
 // --- Network / API Helpers ---
 
-export const buildApiUrl = (config: DBConfig) => {
-  const baseUrl = `http://${config.host}:${config.port}`;
-  if (config.useProxy) {
-    return `https://corsproxy.io/?${encodeURIComponent(baseUrl)}`;
+// VITE_API_URL is public build/runtime configuration, never a secret.
+export const buildApiUrl = (config: Pick<DBConfig, 'host' | 'port'>) => {
+  const configuredUrl = import.meta.env.VITE_API_URL?.trim();
+  if (configuredUrl && config.host === DEFAULT_CONFIG.host && config.port === DEFAULT_CONFIG.port) {
+    return configuredUrl.replace(/\/+$/, '');
   }
-  return baseUrl;
+  return `http://${config.host}:${config.port}`;
 };
 
-export const getApiUrl = () => {
-  let config = getDbConfig();
-  
-  // Автоопределение хоста для production
-  const currentHost = window.location.hostname;
-  if (currentHost !== 'localhost' && currentHost !== '127.0.0.1' && config.host === 'localhost') {
-    config = { ...config, host: currentHost, port: '8000' };
-  }
-  
-  const url = buildApiUrl(config);
-  console.log('[getApiUrl] API URL:', url, 'config:', { host: config.host, port: config.port, useProxy: config.useProxy });
-  return url;
-};
+export const getApiUrl = () => buildApiUrl(getDbConfig());
 
 const handleNetworkError = (e: any, url: string) => {
    const isHttps = window.location.protocol === 'https:';
@@ -286,7 +239,7 @@ const handleNetworkError = (e: any, url: string) => {
           `Для работы без бэкенда переключите режим на "Google Firebase" в настройках.`
         );
      }
-     if (isHttps && !url.includes('https') && !url.includes('corsproxy')) {
+     if (isHttps && url.startsWith('http:')) {
        return new Error(`🛑 БЛОКИРОВКА БРАУЗЕРА (Mixed Content):\nСайт на HTTPS не может обращаться к HTTP API.`);
      }
      return new Error(`🛑 ОШИБКА СОЕДИНЕНИЯ:\nСервер API по адресу ${url} недоступен.`);
@@ -295,6 +248,11 @@ const handleNetworkError = (e: any, url: string) => {
 };
 
 // --- Local Database (Dexie) ---
+
+export const normalizeDictionaryValues = (value: unknown): string => {
+  if (Array.isArray(value)) return value.filter(v => typeof v === 'string').join('; ');
+  return typeof value === 'string' ? value : '';
+};
 
 export interface CategoryMetadata {
   category: EquipmentCategory;
@@ -339,13 +297,16 @@ export const fetchDictionaryFromPostgres = async (): Promise<DictionaryField[]> 
   const config = getDbConfig();
 
   if (config.type === 'firebase') {
-    const currentDb = firebaseDb || initFirebase();
+    const currentDb = getFirebase(config);
     if (!currentDb) throw new Error("Firebase не инициализирован. Проверьте настройки.");
     
     const dictRef = collection(currentDb, "dictionary").withConverter(dictionaryConverter);
     const querySnapshot = await getDocs(dictRef);
     
-    return querySnapshot.docs.map(doc => doc.data());
+    return querySnapshot.docs.map(doc => {
+      const field = doc.data();
+      return { ...field, values: normalizeDictionaryValues(field.values) };
+    });
   }
 
    const apiUrl = getApiUrl();
@@ -364,18 +325,21 @@ export const fetchDictionaryFromPostgres = async (): Promise<DictionaryField[]> 
         fieldName: item.fieldName || item.field_name || item.field || '',
         isActive: item.isActive ?? item.is_active ?? true,
         unit: item.unit || null,
-        values: item.possible_values || item.possibleValues || null
+        values: normalizeDictionaryValues(item.possible_values ?? item.possibleValues)
       })).filter((d: DictionaryField) => d.category && d.fieldName);
    } catch (e: any) {
      throw handleNetworkError(e, apiUrl);
    }
 };
 
+const parseApiTimestamp = (value: string): number =>
+  Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : `${value}Z`);
+
 export const fetchOrdersFromPostgres = async (startDate: number, endDate: number): Promise<{ metadata: OrderMetadata; items: EquipmentItem[] }[]> => {
   const config = getDbConfig();
 
   if (config.type === 'firebase') {
-    const currentDb = firebaseDb || initFirebase();
+    const currentDb = getFirebase(config);
     if (!currentDb) return []; 
 
     const ordersRef = collection(currentDb, "orders").withConverter(orderConverter);
@@ -418,7 +382,7 @@ export const fetchOrdersFromPostgres = async (startDate: number, endDate: number
       metadata: {
         processingId: row.processing_id,
         sourceFile: row.source_file,
-        timestamp: row.processing_date ? new Date(row.processing_date).getTime() : Date.now(),
+        timestamp: row.processing_date ? parseApiTimestamp(row.processing_date) : Date.now(),
         customerName: row.customer_name,
         customerInn: row.customer_inn,
         customerAddress: row.customer_address,
@@ -441,7 +405,7 @@ export const syncWithPostgres = async (data: any) => {
   const config = getDbConfig();
 
   if (config.type === 'firebase') {
-    const currentDb = firebaseDb || initFirebase();
+    const currentDb = getFirebase(config);
     if (!currentDb) {
        console.error("Firebase не готов к синхронизации.");
        return false;
@@ -505,7 +469,8 @@ export const syncWithPostgres = async (data: any) => {
       const response = await fetch(`${apiUrl}/orders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
       });
       if (!response.ok) {
         console.error(`Ошибка записи в БД: ${response.status} ${response.statusText}`);
@@ -529,7 +494,8 @@ export const clearRemoteDatabase = async () => {
 
   const apiUrl = getApiUrl();
   try {
-     await fetch(`${apiUrl}/database/clear`, { method: 'DELETE' });
+     const response = await fetch(`${apiUrl}/database/clear`, { method: 'DELETE' });
+     if (!response.ok) throw new Error(`Не удалось очистить удалённую базу (HTTP ${response.status})`);
      return true;
   } catch (e) {
     throw handleNetworkError(e, apiUrl);
@@ -549,7 +515,7 @@ export const saveDictionaryToPostgres = async (dictionary: DictionaryField[]) =>
       field_name: d.fieldName,
       is_active: d.isActive,
       unit: d.unit || null,
-      possible_values: d.values || null
+      possible_values: normalizeDictionaryValues(d.values) || null
     }));
 
     console.log('[saveDictionaryToPostgres] payload sample:', payload.filter(p => p.unit || p.possible_values).slice(0, 3));
@@ -582,23 +548,25 @@ export const checkConnection = async (config?: DBConfig): Promise<{ ok: boolean;
   const cfg = config || getDbConfig();
 
   if (cfg.type === 'firebase') {
-    // Принудительно пробуем инициализировать или берем кэшированный инстанс
-    const currentDb = firebaseDb || initFirebase(cfg);
-    if (!currentDb) {
+    const options = firebaseOptions(cfg);
+    if (!options) {
       return { ok: false, message: "Не удалось инициализировать Firebase SDK. Проверьте API Key и Project ID." };
     }
+    let probe: FirebaseStorage | undefined;
     try {
-      // Простой тестовый запрос для проверки связи
+      // A settings check may target an unsaved project. Do not replace active storage.
+      const currentDb = activeFirebase?.configKey === JSON.stringify(options)
+        ? activeFirebase.db : (probe = initFirebase(options)).db;
       const dictRef = collection(currentDb, "dictionary");
-      const q = query(dictRef, where("isActive", "==", true));
-      await getDocs(q); 
+      await getDocs(query(dictRef, where("isActive", "==", true)));
       return { ok: true, message: `Успех! Соединение с Firestore (${cfg.firebaseProjectId}) установлено.` };
     } catch (e: any) {
-      console.error("Ошибка проверки связи:", e);
       if (e.code === 'permission-denied') {
         return { ok: false, message: "Доступ запрещен. Проверьте 'Rules' в Firebase Console." };
       }
-      return { ok: false, message: `Ошибка связи [${e.code || 'unknown'}]: ${e.message}` };
+      return { ok: false, message: `Ошибка связи [${e.code || 'unknown'}]` };
+    } finally {
+      if (probe) await deleteApp(probe.app).catch(() => undefined);
     }
   }
 

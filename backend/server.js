@@ -6,17 +6,18 @@ const { Pool } = pg;
 
 const app = express();
 const PORT = 3001;
+const connectionString = process.env.LEGACY_DATABASE_URL;
+if (!connectionString) {
+  throw new Error('Set LEGACY_DATABASE_URL for a separate database before starting the legacy API');
+}
 
-app.use(cors());
+const allowedOrigins = (process.env.LEGACY_CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean);
+app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
 
 // Подключение к PostgreSQL
 const pool = new Pool({
-  host: 'localhost',
-  port: 5432,
-  database: 'postgres',
-  user: 'postgres',
-  password: 'postgres',
+  connectionString,
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 2000,
@@ -98,9 +99,9 @@ app.post('/api/orders', async (req, res) => {
     items, total_quantity, metadata 
   } = req.body;
   
-  const client = await pool.connect();
-  
+  let client;
   try {
+    client = await pool.connect();
     await client.query('BEGIN');
     
     // Вставляем заказ
@@ -136,11 +137,18 @@ app.post('/api/orders', async (req, res) => {
     await client.query('COMMIT');
     res.json({ success: true, orderId });
   } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Error saving order:', err);
-    res.status(500).json({ error: err.message });
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        client.release(true);
+        client = undefined;
+      }
+    }
+    console.error('Error saving order:', err.code || err.name);
+    res.status(500).json({ error: 'Could not save order' });
   } finally {
-    client.release();
+    client?.release();
   }
 });
 
@@ -222,6 +230,6 @@ app.post('/api/init', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`🚀 Backend running on http://localhost:${PORT}`);
+app.listen(PORT, '127.0.0.1', () => {
+  console.log(`🚀 Backend running on http://127.0.0.1:${PORT}`);
 });

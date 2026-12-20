@@ -49,20 +49,7 @@ export const addLog = (level: LogLevel, message: string, details?: any) => {
     console.log(`[${level.toUpperCase()}] ${message}`, details || '');
   }
 
-  // Save to file via Vite dev server
-  try {
-    const isLocal = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
-    if (!isLocal) return;
-    const payload = JSON.stringify(entry);
-    if (payload.length > 20000) return;
-    fetch('/api/log', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload
-    }).catch(err => console.error("Failed to send log to server:", err));
-  } catch (e) {
-    // Ignore fetch errors if not in dev mode
-  }
+
 };
 
 export const clearLogs = () => {

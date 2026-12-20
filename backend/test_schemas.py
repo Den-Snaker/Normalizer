@@ -93,15 +93,15 @@ class TestSchemas:
         """Test ExtractRequest model."""
         req = ExtractRequest(
             content="Текст заказа",
-            model="gemini-2.0-flash"
+            model="custom-model"
         )
         assert req.content == "Текст заказа"
-        assert req.model == "gemini-2.0-flash"
+        assert req.model == "custom-model"
 
     def test_extract_request_default_model(self):
         """Test ExtractRequest default model."""
         req = ExtractRequest(content="Текст")
-        assert req.model == "gemini-2.0-flash"
+        assert req.model == "gemini-3.6-flash"
 
     def test_enrich_request(self):
         """Test EnrichRequest model."""
@@ -112,7 +112,7 @@ class TestSchemas:
         )
         req = EnrichRequest(item=item)
         assert req.item.name == "Dell PowerEdge"
-        assert req.model == "gemini-2.0-flash"
+        assert req.model == "gemini-3.6-flash"
 
     def test_duplicate_check_request(self):
         """Test DuplicateCheckRequest model."""

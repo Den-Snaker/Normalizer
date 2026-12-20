@@ -1,20 +1,12 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# Веб-интерфейс Normalizer
 
-# Run and deploy your AI Studio app
+React/TypeScript SPA для разбора документов, настройки модели, справочника КТРУ и истории заказов. Нужен Node.js 24 LTS (не ниже 24.12.0).
 
-This contains everything you need to run your app locally.
+```bash
+npm ci --ignore-scripts
+npm run dev
+```
 
-View your app in AI Studio: https://ai.studio/apps/35c5b740-2eca-4787-8be3-d9af752b86bc
+Откройте <http://127.0.0.1:3000>. FastAPI и PostgreSQL запускаются отдельно по [инструкции в корне](../README.md). Не добавляйте ключи в переменные Vite: вводите их в интерфейсе для текущей вкладки.
 
-## Run Locally
-
-**Prerequisites:**  Node.js
-
-
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+Проверки: `npm run typecheck`, `npm test`, `npm run build`.

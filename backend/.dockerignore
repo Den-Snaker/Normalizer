@@ -1,0 +1,10 @@
+*
+!requirements.txt
+!main.py
+!database.py
+!models.py
+!schemas.py
+!settings.py
+!services/
+services/*
+!services/*.py

@@ -7,11 +7,13 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    maxWorkers: 2,
     setupFiles: ['./test/setup.ts'],
     include: ['**/*.{test,spec}.{ts,tsx}'],
     coverage: {
+      provider: "v8",
       reporter: ['text', 'json', 'html'],
-      exclude: ['node_modules/', 'test/']
+      include: ['services/**/*.ts']
     }
   },
   resolve: {

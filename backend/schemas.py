@@ -1,8 +1,8 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from uuid import UUID
-from models import EquipmentCategory
+from settings import DEFAULT_GEMINI_MODEL
 
 
 class Characteristic(BaseModel):
@@ -11,10 +11,10 @@ class Characteristic(BaseModel):
 
 
 class EquipmentItemCreate(BaseModel):
-    category: str
-    name: str
-    ktru_code: Optional[str] = None
-    quantity: int = 1
+    category: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1)
+    ktru_code: Optional[str] = Field(default=None, max_length=100)
+    quantity: int = Field(default=1, ge=1, le=2_147_483_647)
     characteristics: Optional[List[Characteristic]] = None
 
 
@@ -26,20 +26,25 @@ class EquipmentItemResponse(BaseModel):
     quantity: int
     characteristics: Optional[List[Characteristic]]
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class OrderCreate(BaseModel):
-    processing_id: str
-    source_file: Optional[str] = None
-    doc_date: Optional[str] = None
-    customer_name: Optional[str] = None
-    customer_inn: Optional[str] = None
+    processing_id: str = Field(min_length=1, max_length=100)
+    source_file: Optional[str] = Field(default=None, max_length=500)
+    doc_date: Optional[str] = Field(default=None, max_length=50)
+    customer_name: Optional[str] = Field(default=None, max_length=500)
+    customer_inn: Optional[str] = Field(default=None, max_length=20)
     customer_address: Optional[str] = None
     other_details: Optional[str] = None
     items: List[EquipmentItemCreate]
-    token_usage: Optional[str] = None
+    token_usage: Optional[str] = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def check_total_quantity(self):
+        if sum(item.quantity for item in self.items) > 2_147_483_647:
+            raise ValueError("total_quantity exceeds the database limit")
+        return self
 
 
 class OrderResponse(BaseModel):
@@ -56,15 +61,14 @@ class OrderResponse(BaseModel):
     total_quantity: int
     items: List[EquipmentItemResponse]
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class DictionaryFieldCreate(BaseModel):
-    category: str
-    field_name: str
+    category: str = Field(min_length=1, max_length=100)
+    field_name: str = Field(min_length=1, max_length=255)
     is_active: bool = True
-    unit: Optional[str] = None
+    unit: Optional[str] = Field(default=None, max_length=120)
     possible_values: Optional[str] = None
 
 
@@ -76,8 +80,7 @@ class DictionaryFieldResponse(BaseModel):
     unit: Optional[str]
     possible_values: Optional[str]
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class CategoryMetadataCreate(BaseModel):
@@ -90,13 +93,12 @@ class CategoryMetadataResponse(BaseModel):
     category: str
     ktru_index: Optional[str]
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ExtractRequest(BaseModel):
     content: str
-    model: str = "gemini-2.0-flash"
+    model: str = DEFAULT_GEMINI_MODEL
 
 
 class ExtractResponse(BaseModel):
@@ -107,7 +109,7 @@ class ExtractResponse(BaseModel):
 
 class EnrichRequest(BaseModel):
     item: EquipmentItemCreate
-    model: str = "gemini-2.0-flash"
+    model: str = DEFAULT_GEMINI_MODEL
 
 
 class EnrichResponse(BaseModel):
@@ -155,7 +157,8 @@ class OllamaRequest(BaseModel):
     stream: bool = False
     options: Optional[Dict[str, Any]] = None
     images: Optional[List[str]] = None
-    api_key: Optional[str] = None  # Custom API key (optional, overrides env)
+    format: Optional[str | Dict[str, Any]] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
 
 
 class OllamaResponse(BaseModel):

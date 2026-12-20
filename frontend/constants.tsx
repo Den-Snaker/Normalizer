@@ -54,6 +54,7 @@ export const CATEGORIES_CONFIG: Record<string, string[]> = {
 
 export const LLM_MODELS = {
   google: [
+    { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', context: '1M' },
     { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro Preview', context: '1M', newest: true },
     { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview', context: '1M', newest: true },
     { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', context: '1M' },

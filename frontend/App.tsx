@@ -18,7 +18,9 @@ import {
   saveDictionaryToPostgres,
   checkConnection, getApiUrl
 } from './services/db.ts';
-import { parseFile, convertPdfToImages, isVisionModel } from './services/parsers.ts';
+import { prepareFileForProvider } from './services/parsers.ts';
+import { GoogleGenAI } from '@google/genai';
+import { requestOllama } from './services/ollama';
 import { subscribeLogs, LogEntry, clearLogs, addLog } from './services/logger.ts';
 
 const parseTokenString = (str: string) => {
@@ -48,7 +50,7 @@ const App: React.FC = () => {
   const [appLogs, setAppLogs] = useState<LogEntry[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   
-  const [dbConfig, setDbConfig] = useState<DBConfig>(getDbConfig());
+  const [dbConfig, setDbConfig] = useState<DBConfig>(getDbConfig);
   const [isSettingsSaved, setIsSettingsSaved] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [dateRange, setDateRange] = useState({ 
@@ -77,52 +79,27 @@ const App: React.FC = () => {
   const [llmStatus, setLlmStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [isCheckingLlm, setIsCheckingLlm] = useState(false);
 
-  // API Key sources: 'env' (from .env.local) or 'custom' (user-provided via dbConfig)
-  // Note: Ollama Cloud key is NOT exposed from env for security reasons
-  const envKeys = {
-    google: import.meta.env.VITE_GEMINI_API_KEY as string | undefined,
-    openrouter: import.meta.env.VITE_OPENROUTER_API_KEY as string | undefined,
-    ollama: undefined, // Never expose Ollama Cloud key from env - user must enter it
-  };
-
-  const maskKey = (key: string | undefined): string => {
-    if (!key || key.length < 4) return '';
-    return `...${key.slice(-4)}`;
-  };
-
   const handleCheckLlm = async () => {
     setIsCheckingLlm(true);
     setLlmStatus(null);
     const TIMEOUT_MS = 15000;
-    
-    const withTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
-      return Promise.race([
-        promise,
-        new Promise<T>((_, reject) => 
-          setTimeout(() => reject(new Error(`Превышено время ожидания (${ms/1000}с)`)), ms)
-        )
-      ]);
-    };
     
     try {
       const config = dbConfig.llm;
       const testPrompt = 'Ответь одним словом: ОК';
       
       if (config.provider === 'google') {
-        const apiKey = config.googleApiKey || import.meta.env.VITE_GEMINI_API_KEY || '';
+        const apiKey = config.googleApiKey.trim();
         if (!apiKey) throw new Error('API ключ Google Gemini не указан. Введите ключ в настройках.');
-        const { GoogleGenAI } = await import('@google/genai');
         const ai = new GoogleGenAI({ apiKey });
-        await withTimeout(
-          ai.models.generateContent({
-            model: config.googleModel,
-            contents: testPrompt,
-          }),
-          TIMEOUT_MS
-        );
+        await ai.models.generateContent({
+          model: config.googleModel,
+          contents: testPrompt,
+          config: { abortSignal: AbortSignal.timeout(TIMEOUT_MS) },
+        });
         setLlmStatus({ ok: true, msg: `✓ Модель ${config.googleModel} доступна` });
       } else if (config.provider === 'openrouter') {
-        const apiKey = config.openrouterApiKey || import.meta.env.VITE_OPENROUTER_API_KEY || '';
+        const apiKey = config.openrouterApiKey.trim();
         if (!apiKey) throw new Error('API ключ OpenRouter не указан. Введите ключ в настройках.');
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -142,8 +119,7 @@ const App: React.FC = () => {
           });
           clearTimeout(timeoutId);
           if (!response.ok) {
-            const err = await response.json();
-            throw new Error(err.error?.message || `Ошибка ${response.status}`);
+            throw new Error(`Ошибка OpenRouter (HTTP ${response.status})`);
           }
           setLlmStatus({ ok: true, msg: `✓ Модель ${config.openrouterModel} доступна` });
         } catch (e: any) {
@@ -152,44 +128,17 @@ const App: React.FC = () => {
           throw e;
         }
       } else if (config.provider === 'ollama') {
-        const isCloud = config.ollamaMode === 'cloud';
-        const endpoint = isCloud ? getApiUrl() : config.ollamaEndpoint;
-        const model = isCloud ? config.ollamaCloudModel : config.ollamaLocalModel;
-        
-        if (!model) throw new Error('Модель Ollama не выбрана. Выберите модель в настройках.');
-        
-        const body: Record<string, any> = {
-          model,
-          prompt: testPrompt,
-          stream: false,
-        };
-        
-        if (isCloud) {
-          if (!config.ollamaCloudApiKey) {
-            throw new Error('API ключ Ollama Cloud не указан. Введите ключ в настройках.');
-          }
-          body.api_key = config.ollamaCloudApiKey;
-        }
-        
+        const model = config.ollamaMode === 'cloud' ? config.ollamaCloudModel : config.ollamaLocalModel;
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
         try {
-          const response = await fetch(`${endpoint}/ollama/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: controller.signal,
-          });
-          clearTimeout(timeoutId);
-          if (!response.ok) {
-            const err = await response.text();
-            throw new Error(err || `Ошибка ${response.status}`);
-          }
+          await requestOllama(config, { prompt: testPrompt }, controller.signal);
           setLlmStatus({ ok: true, msg: `✓ Модель ${model} доступна` });
         } catch (e: any) {
-          clearTimeout(timeoutId);
           if (e.name === 'AbortError') throw new Error(`Превышено время ожидания (${TIMEOUT_MS/1000}с)`);
           throw e;
+        } finally {
+          clearTimeout(timeoutId);
         }
       }
     } catch (e: any) {
@@ -214,7 +163,7 @@ const App: React.FC = () => {
   const [scanEnd, setScanEnd] = useState(99);
   const [scanRequestsPerSecond, setScanRequestsPerSecond] = useState(0.5);
   const [scanPauseSeconds, setScanPauseSeconds] = useState(2.0);
-  const [scanResults, setScanResults] = useState<{item_id: string; name: string; status: string}[]>([]);
+  const [scanResults, setScanResults] = useState<{item_id: string; name: string; status: string; ktru_status?: string}[]>([]);
   const [scanProgress, setScanProgress] = useState<{current: number; total: number; status: string} | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [scannedCodesCount, setScannedCodesCount] = useState<number | null>(null);
@@ -256,12 +205,9 @@ const App: React.FC = () => {
       const end = new Date().getTime();
       const remoteOrders = await fetchOrdersFromPostgres(start, end);
       
-      if (remoteOrders.length > 0) {
-        setHistory(remoteOrders.sort((a, b) => b.metadata.timestamp - a.metadata.timestamp));
-      } else {
-        const localOrders = await db.orders.orderBy('metadata.timestamp').reverse().toArray();
-        setHistory(localOrders);
-      }
+      const localOrders = await db.orders.toArray();
+      const merged = new Map([...localOrders, ...remoteOrders].map(order => [order.metadata.processingId, order]));
+      setHistory([...merged.values()].sort((a, b) => b.metadata.timestamp - a.metadata.timestamp));
     } catch (e) {
       const localOrders = await db.orders.orderBy('metadata.timestamp').reverse().toArray();
       setHistory(localOrders);
@@ -730,71 +676,11 @@ const App: React.FC = () => {
     try {
       const curDict = await db.dictionary.toArray();
       
-      let content: string | { data: string; mimeType: string } | { data: string; mimeType: string }[];
-      
-      const ext = task.file.name.split('.').pop()?.toLowerCase();
-      const isPdf = ext === 'pdf';
-      
-      const config = dbConfig.llm;
-      const isGoogle = config.provider === 'google';
-      
-      // Для Google - отправляем файл как есть (PDF, изображения)
-      // Для других провайдеров - извлекаем текст / конвертируем в изображения
-      if (isGoogle) {
-        // Google Gemini поддерживает файлы напрямую
-        const fileData = await new Promise<{ data: string; mimeType: string }>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.readAsDataURL(task.file);
-          reader.onload = () => {
-            const result = reader.result as string;
-            const base64 = result.split(',')[1];
-            const mimeTypes: Record<string, string> = {
-              'pdf': 'application/pdf',
-              'png': 'image/png',
-              'jpg': 'image/jpeg',
-              'jpeg': 'image/jpeg',
-              'webp': 'image/webp',
-              'gif': 'image/gif',
-              'heic': 'image/heic',
-              'heif': 'image/heif',
-            };
-            const mimeType = mimeTypes[ext || ''] || task.file.type || 'application/octet-stream';
-            resolve({ data: base64, mimeType });
-          };
-          reader.onerror = reject;
-        });
-        
-        // Для DOCX/XLSX/MSG - всё равно парсим в текст
-        if (['docx', 'doc', 'xlsx', 'xls', 'msg'].includes(ext || '')) {
-          content = await parseFile(task.file);
-        } else {
-          content = fileData;
-        }
-      } else {
-        // Для OpenRouter и Ollama - существующая логика
-        if (isPdf) {
-          try {
-            const text = await parseFile(task.file) as string;
-            if (text && text.length > 100) {
-              content = text;
-            } else {
-              console.log('[processFile] PDF text too short, converting to images');
-              content = await convertPdfToImages(task.file, 5);
-            }
-          } catch (pdfErr: any) {
-            console.log('[processFile] PDF error, converting to images:', pdfErr.message);
-            content = await convertPdfToImages(task.file, 5);
-          }
-        } else {
-          content = await parseFile(task.file);
-        }
-      }
-      
-      const { items, metadata, tokenUsage: exU } = await extractDataWithSchema(content, curDict, dbConfig.model, handleRetryNotification);
+      const config = getDbConfig();
+      const content = await prepareFileForProvider(task.file, config.llm.provider);
+      const { items, metadata, tokenUsage: exU } = await extractDataWithSchema(content, curDict, config.model, handleRetryNotification);
       updateTokenStats('Анализ', exU);
-      if (!items.length) {
-        addLog('warn', `Пустое распознавание: ${task.fileName}`, { file: task.fileName });
-      }
+      if (!items.length) throw new Error('В документе не найдено позиций заказа.');
       setTasks(prev => prev.map(t => t.id === task.id ? { ...t, progress: 40, status: 'enriching' } : t));
       const enriched: EquipmentItem[] = [];
       for (let i = 0; i < items.length; i++) {
@@ -810,12 +696,15 @@ const App: React.FC = () => {
       }));
 
       await db.orders.add({ metadata: finalMeta, items: sanitizedItems });
-      syncWithPostgres({ metadata: finalMeta, items: sanitizedItems });
-      const exportResult = await fillExcel(enriched, finalMeta, curDict, template || undefined);
+      const [savedRemotely, exportResult] = await Promise.all([
+        syncWithPostgres({ metadata: finalMeta, items: sanitizedItems }),
+        fillExcel(enriched, finalMeta, curDict, template || undefined),
+      ]);
       setTasks(prev => prev.map(t => t.id === task.id ? {
         ...t,
         status: 'completed',
         progress: 100,
+        warning: savedRemotely ? undefined : 'Заказ сохранён в браузере, но не синхронизирован.',
         xlsxUrl: exportResult?.url,
         xlsxFileName: exportResult?.fileName
       } : t));
@@ -906,9 +795,11 @@ const App: React.FC = () => {
 
     try {
       await clearRemoteDatabase();
-      await db.dictionary.clear();
-      await db.orders.clear();
-      await db.categoryMetadata.clear();
+      await db.transaction('rw', db.dictionary, db.orders, db.categoryMetadata, async () => {
+        await db.dictionary.clear();
+        await db.orders.clear();
+        await db.categoryMetadata.clear();
+      });
       setDictionary([]);
       setHistory([]);
       setCategoryMeta([]);
@@ -1015,6 +906,7 @@ const App: React.FC = () => {
                         <div className="flex items-center justify-between gap-3">
                           <span className="text-xs truncate font-medium flex-grow">{t.fileName}</span>
                           <div className="flex items-center gap-3">
+                            {t.warning && <span className="text-xs text-amber-700">{t.warning}</span>}
                             {t.status === 'completed' && t.xlsxUrl && (
                               <a
                                 href={t.xlsxUrl}
@@ -1652,50 +1544,18 @@ const App: React.FC = () => {
               </div>
 
               <div className="space-y-4 pt-4 border-t">
-                {dbConfig.llm.provider === 'google' && (() => {
-                  const hasEnvKey = !!envKeys.google;
-                  const useCustomKey = !!dbConfig.llm.googleApiKey;
-                  return (
+                {dbConfig.llm.provider === 'google' && (
                   <div className="space-y-4">
-                    <div className="space-y-1">
-                      <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-black uppercase text-slate-400">API Key Google Gemini</label>
-                        {hasEnvKey && !useCustomKey && (
-                          <span className="text-[10px] text-emerald-600 font-bold">✓ Найден в конфигурации: {maskKey(envKeys.google)}</span>
-                        )}
-                      </div>
-                      <div className="flex gap-2">
-                        {hasEnvKey && (
-                          <label className="flex items-center gap-1 text-xs">
-                            <input 
-                              type="radio" 
-                              checked={!useCustomKey} 
-                              onChange={() => setDbConfig({...dbConfig, llm: {...dbConfig.llm, googleApiKey: ''}})}
-                              className="w-3 h-3"
-                            />
-                            <span>Из .env</span>
-                          </label>
-                        )}
-                        <label className="flex items-center gap-1 text-xs">
-                          <input 
-                            type="radio" 
-                            checked={useCustomKey} 
-                            onChange={() => setDbConfig({...dbConfig, llm: {...dbConfig.llm, googleApiKey: dbConfig.llm.googleApiKey || ' '}})}
-                            className="w-3 h-3"
-                          />
-                          <span>API ключ</span>
-                        </label>
-                      </div>
-                      {useCustomKey && (
-                        <input 
-                          type="password" 
-                          value={dbConfig.llm.googleApiKey || ''} 
-                          onChange={e => setDbConfig({...dbConfig, llm: {...dbConfig.llm, googleApiKey: e.target.value}})} 
-                          placeholder="AIza..." 
-                          className="w-full p-2 bg-white border rounded-lg text-sm font-mono" 
-                        />
-                      )}
-                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[10px] font-black uppercase text-slate-400">API-ключ Google Gemini (до перезагрузки)</span>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={dbConfig.llm.googleApiKey}
+                        onChange={e => setDbConfig({...dbConfig, llm: {...dbConfig.llm, googleApiKey: e.target.value}})}
+                        className="w-full p-2 bg-white border rounded-lg text-sm font-mono"
+                      />
+                    </label>
                     <div className="space-y-1">
                       <label className="text-[10px] font-black uppercase text-slate-400">Модель</label>
                       <select value={dbConfig.llm.googleModel} onChange={e => setDbConfig({...dbConfig, llm: {...dbConfig.llm, googleModel: e.target.value}})} className="w-full bg-white border p-2 rounded-lg text-sm font-bold outline-none">
@@ -1712,53 +1572,20 @@ const App: React.FC = () => {
                        <div className={`p-3 rounded-lg text-xs font-medium border ${llmStatus.ok ? 'bg-emerald-50 text-emerald-700 border-emerald-100' : 'bg-red-50 text-red-700 border-red-100'}`}>{llmStatus.msg}</div>
                      )}
                    </div>
-                   );
-                 })()}
+                 )}
 
-                 {dbConfig.llm.provider === 'openrouter' && (() => {
-                  const hasEnvKey = !!envKeys.openrouter;
-                  const useCustomKey = !!dbConfig.llm.openrouterApiKey;
-                  return (
+                 {dbConfig.llm.provider === 'openrouter' && (
                   <div className="space-y-4">
-                    <div className="space-y-1">
-                      <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-black uppercase text-slate-400">API Key OpenRouter</label>
-                        {hasEnvKey && !useCustomKey && (
-                          <span className="text-[10px] text-emerald-600 font-bold">✓ Найден в конфигурации: {maskKey(envKeys.openrouter)}</span>
-                        )}
-                      </div>
-                      <div className="flex gap-2">
-                        {hasEnvKey && (
-                          <label className="flex items-center gap-1 text-xs">
-                            <input 
-                              type="radio" 
-                              checked={!useCustomKey} 
-                              onChange={() => setDbConfig({...dbConfig, llm: {...dbConfig.llm, openrouterApiKey: ''}})}
-                              className="w-3 h-3"
-                            />
-                            <span>Из .env</span>
-                          </label>
-                        )}
-                        <label className="flex items-center gap-1 text-xs">
-                          <input 
-                            type="radio" 
-                            checked={useCustomKey} 
-                            onChange={() => setDbConfig({...dbConfig, llm: {...dbConfig.llm, openrouterApiKey: dbConfig.llm.openrouterApiKey || ' '}})}
-                            className="w-3 h-3"
-                          />
-                          <span>API ключ</span>
-                        </label>
-                      </div>
-                      {useCustomKey && (
-                        <input 
-                          type="password" 
-                          value={dbConfig.llm.openrouterApiKey || ''} 
-                          onChange={e => setDbConfig({...dbConfig, llm: {...dbConfig.llm, openrouterApiKey: e.target.value}})} 
-                          placeholder="sk-or-..." 
-                          className="w-full p-2 bg-white border rounded-lg text-sm font-mono" 
-                        />
-                      )}
-                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[10px] font-black uppercase text-slate-400">API-ключ OpenRouter (до перезагрузки)</span>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={dbConfig.llm.openrouterApiKey}
+                        onChange={e => setDbConfig({...dbConfig, llm: {...dbConfig.llm, openrouterApiKey: e.target.value}})}
+                        className="w-full p-2 bg-white border rounded-lg text-sm font-mono"
+                      />
+                    </label>
                     <div className="space-y-1">
                       <label className="text-[10px] font-black uppercase text-slate-400">Модель</label>
                       <select value={dbConfig.llm.openrouterModel} onChange={e => setDbConfig({...dbConfig, llm: {...dbConfig.llm, openrouterModel: e.target.value}})} className="w-full bg-white border p-2 rounded-lg text-sm font-bold outline-none">
@@ -1775,8 +1602,7 @@ const App: React.FC = () => {
                       <div className={`p-3 rounded-lg text-xs font-medium border ${llmStatus.ok ? 'bg-emerald-50 text-emerald-700 border-emerald-100' : 'bg-red-50 text-red-700 border-red-100'}`}>{llmStatus.msg}</div>
                     )}
                   </div>
-                  );
-                })()}
+                )}
 
                 {dbConfig.llm.provider === 'ollama' && (
                   <div className="space-y-4">
@@ -1820,6 +1646,9 @@ const App: React.FC = () => {
                           <button onClick={async () => { await saveDbConfig(dbConfig); setIsSettingsSaved(true); setTimeout(() => setIsSettingsSaved(false), 2000); }} className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white py-2 rounded-lg text-xs font-bold transition-colors">{isSettingsSaved ? '✓ Сохранено' : 'Сохранить'}</button>
                           <button onClick={handleCheckLlm} disabled={isCheckingLlm} className="flex-1 bg-white border border-slate-200 text-slate-700 py-2 rounded-lg text-xs font-bold hover:bg-slate-50 transition-colors disabled:opacity-50">{isCheckingLlm ? 'Проверка...' : 'Проверить'}</button>
                         </div>
+                        {llmStatus && (
+                          <div className={`p-3 rounded-lg text-xs font-medium border ${llmStatus.ok ? 'bg-emerald-50 text-emerald-700 border-emerald-100' : 'bg-red-50 text-red-700 border-red-100'}`}>{llmStatus.msg}</div>
+                        )}
                       </>
                     ) : (() => {
                       // Ollama Cloud - always requires user to enter API key (no env fallback for security)
@@ -1863,32 +1692,15 @@ const App: React.FC = () => {
               <div className="space-y-4">
                 <div className="grid grid-cols-3 gap-3">
                   <div className="space-y-1">
-                    <label className="text-[10px] font-black uppercase text-slate-400">IP / Host</label>
-                    <input value={dbConfig.host} onChange={e => setDbConfig({...dbConfig, host: e.target.value})} placeholder="79.174.88.161" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
+                    <label className="text-[10px] font-black uppercase text-slate-400">Хост API</label>
+                    <input value={dbConfig.host} onChange={e => setDbConfig({...dbConfig, host: e.target.value})} placeholder="localhost" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[10px] font-black uppercase text-slate-400">Порт</label>
-                    <input value={dbConfig.port} onChange={e => setDbConfig({...dbConfig, port: e.target.value})} placeholder="16372" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-black uppercase text-slate-400">Имя БД</label>
-                    <input value={dbConfig.dbName} onChange={e => setDbConfig({...dbConfig, dbName: e.target.value})} placeholder="ktru_1" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
+                    <label className="text-[10px] font-black uppercase text-slate-400">Порт API</label>
+                    <input value={dbConfig.port} onChange={e => setDbConfig({...dbConfig, port: e.target.value})} placeholder="8000" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-black uppercase text-slate-400">Пользователь</label>
-                    <input value={dbConfig.user} onChange={e => setDbConfig({...dbConfig, user: e.target.value})} placeholder="ktru_dev" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-black uppercase text-slate-400">Пароль</label>
-                    <input type="password" value={dbConfig.password} onChange={e => setDbConfig({...dbConfig, password: e.target.value})} placeholder="******" className="w-full p-2 bg-slate-50 border rounded-lg text-sm" />
-                  </div>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <input type="checkbox" id="useProxy" checked={dbConfig.useProxy} onChange={e => setDbConfig({...dbConfig, useProxy: e.target.checked})} className="w-4 h-4" />
-                  <label htmlFor="useProxy" className="text-xs font-bold text-slate-500">Использовать прокси (CORS)</label>
-                </div>
+                <p className="text-xs text-slate-500">Подключение PostgreSQL настраивается на сервере, не в браузере.</p>
                 <div className="flex space-x-3">
                   <button onClick={async () => { await saveDbConfig(dbConfig); setIsSettingsSaved(true); setTimeout(() => setIsSettingsSaved(false), 2000); }} className="flex-1 bg-indigo-600 text-white py-3 rounded-xl font-bold shadow-lg">{isSettingsSaved ? '✅ Сохранено' : 'Сохранить'}</button>
                   <button onClick={handleCheckConnection} className="flex-1 bg-white border border-slate-200 text-slate-700 py-3 rounded-xl font-bold">Проверить</button>
